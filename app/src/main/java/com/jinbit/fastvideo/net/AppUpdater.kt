@@ -24,6 +24,8 @@ import kotlin.coroutines.coroutineContext
 object AppUpdater {
     const val GITHUB_REPO_URL = "https://github.com/Dante2055/FastVideo-Android"
     const val RELEASES_PAGE_URL = "https://github.com/Dante2055/FastVideo-Android/releases"
+    const val SPONSOR_URL_ZH = "https://taojinniang.cn"
+    const val SPONSOR_URL_EN = "https://taojinniang.cn/en/"
     private const val LATEST_RELEASE_API = "https://api.github.com/repos/Dante2055/FastVideo-Android/releases/latest"
 
     data class ReleaseInfo(
@@ -58,9 +60,9 @@ object AppUpdater {
     fun getCurrentVersionName(context: Context): String {
         return try {
             val pi = context.packageManager.getPackageInfo(context.packageName, 0)
-            pi.versionName?.takeIf { it.isNotBlank() } ?: "1.4.0"
+            pi.versionName?.takeIf { it.isNotBlank() } ?: "1.4.1"
         } catch (_: Exception) {
-            "1.4.0"
+            "1.4.1"
         }
     }
 

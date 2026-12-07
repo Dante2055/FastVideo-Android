@@ -19,7 +19,11 @@ import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
 import android.os.Build
+import android.text.SpannableStringBuilder
+import android.text.Spanned
 import android.text.TextUtils
+import android.text.style.ForegroundColorSpan
+import android.text.style.StyleSpan
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.KeyEvent
@@ -593,7 +597,8 @@ object BrowserSheets {
         onAdBlockToggled: (Boolean) -> Unit,
         onClearWebCache: () -> Unit,
         onClearWebCacheQuietly: () -> Unit,
-        onLanguageChanged: () -> Unit = {}
+        onLanguageChanged: () -> Unit = {},
+        onOpenAboutUrl: (String) -> Unit = onOpenUrl
     ) {
         openPopoverSession(context, anchorView, initialWidthDp = 316) { session ->
             val col = LinearLayout(context).apply {
@@ -712,7 +717,7 @@ object BrowserSheets {
                         onAdBlockChanged = onAdBlockToggled,
                         onClearWebCacheQuietly = onClearWebCacheQuietly,
                         onLanguageChanged = onLanguageChanged,
-                        onOpenUrl = onOpenUrl
+                        onOpenUrl = onOpenAboutUrl
                     )
                 }
             )
@@ -744,7 +749,7 @@ object BrowserSheets {
                     session.push(342) { sub ->
                         buildAboutFastVideoView(
                             session = sub,
-                            onOpenUrl = onOpenUrl
+                            onOpenUrl = onOpenAboutUrl
                         )
                     }
                 }
@@ -1251,7 +1256,7 @@ object BrowserSheets {
 
         val outer = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(0, 0, 0, dp(8, context))
+            setPadding(0, 0, 0, 0)
         }
         outer.addView(buildPopoverHeader(context, session, title = tr("关于 FastVideo", "About FastVideo")))
         outer.addView(View(context).apply {
@@ -1486,22 +1491,6 @@ object BrowserSheets {
         outer.addView(
             buildActionRow(
                 context = context,
-                iconKind = SheetIconKind.SHARE_NODES,
-                iconTint = "#2563EB",
-                iconBg = "#DBEAFE",
-                title = tr("推荐给朋友", "Recommend to Friends"),
-                subtitle = tr("分享项目链接给朋友", "Share project link with friends"),
-                trailingValue = null
-            ) {
-                session.dismiss()
-                AppUpdater.shareAppLink(context)
-            }
-        )
-        outer.addView(buildDivider(context))
-
-        outer.addView(
-            buildActionRow(
-                context = context,
                 iconKind = SheetIconKind.HOME_TAB,
                 iconTint = "#475569",
                 iconBg = "#F1F5F9",
@@ -1513,6 +1502,89 @@ object BrowserSheets {
                 onOpenUrl(AppUpdater.GITHUB_REPO_URL)
             }
         )
+        outer.addView(buildDivider(context))
+
+        outer.addView(
+            buildActionRow(
+                context = context,
+                iconKind = SheetIconKind.SHARE_NODES,
+                iconTint = "#2563EB",
+                iconBg = "#DBEAFE",
+                title = tr("推荐给朋友", "Recommend to Friends"),
+                subtitle = tr("分享项目链接给朋友", "Share project link with friends"),
+                trailingValue = null
+            ) {
+                session.dismiss()
+                AppUpdater.shareAppLink(context)
+            }
+        )
+
+        outer.addView(View(context).apply {
+            setBackgroundColor(Color.parseColor("#F1F4F8"))
+        }, LinearLayout.LayoutParams(MATCH_PARENT, dp(1, context)))
+
+        val domainAtom = "taojinniang\u2060.\u2060cn"
+        val sponsorText = SpannableStringBuilder().apply {
+            if (I18n.isEnglish()) {
+                append("Free forever · Exclusively sponsored by\n")
+                val hlStart = length
+                append("Taojinniang Douchi ($domainAtom)")
+                setSpan(
+                    ForegroundColorSpan(Color.parseColor("#18B368")),
+                    hlStart,
+                    length,
+                    Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+                )
+                setSpan(
+                    StyleSpan(Typeface.BOLD),
+                    hlStart,
+                    length,
+                    Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+                )
+            } else {
+                append("本软件永久免费 · 由")
+                val hlStart = length
+                append("桃金娘豆豉 ($domainAtom)")
+                setSpan(
+                    ForegroundColorSpan(Color.parseColor("#18B368")),
+                    hlStart,
+                    length,
+                    Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+                )
+                setSpan(
+                    StyleSpan(Typeface.BOLD),
+                    hlStart,
+                    length,
+                    Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+                )
+                append("独家赞助")
+            }
+        }
+
+        val botRad = dp(18, context).toFloat()
+        val sponsorFooter = LinearLayout(context).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER
+            setPadding(dp(10, context), dp(10, context), dp(10, context), dp(11, context))
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#FAFBFD"))
+                cornerRadii = floatArrayOf(0f, 0f, 0f, 0f, botRad, botRad, botRad, botRad)
+            }
+            isClickable = true
+            isFocusable = true
+            setOnClickListener {
+                session.dismiss()
+                onOpenUrl(if (I18n.isEnglish()) AppUpdater.SPONSOR_URL_EN else AppUpdater.SPONSOR_URL_ZH)
+            }
+        }
+        sponsorFooter.addView(TextView(context).apply {
+            text = sponsorText
+            gravity = Gravity.CENTER
+            setTextColor(Color.parseColor("#64748B"))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.8f)
+            setLineSpacing(dp(2, context).toFloat(), 1f)
+        }, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+        outer.addView(sponsorFooter, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
 
         return outer
     }

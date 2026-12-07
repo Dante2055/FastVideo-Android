@@ -146,6 +146,12 @@ app/src/main/java/com/jinbit/fastvideo/
 
 ---
 
+## Sponsor
+
+FastVideo is free forever with zero ads, exclusively sponsored by [**Taojinniang Douchi (taojinniang.cn)**](https://taojinniang.cn/en/).
+
+---
+
 ## Disclaimer & License
 
 1. FastVideo is built for learning and researching streaming protocols, multi-threaded HTTP transport, and Android Media3 playback.

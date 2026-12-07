@@ -146,6 +146,12 @@ app/src/main/java/com/jinbit/fastvideo/
 
 ---
 
+## 赞助与免费声明
+
+本软件永久免费、无广告，由 [**桃金娘豆豉（taojinniang.cn）**](https://taojinniang.cn) 独家赞助支持。
+
+---
+
 ## 免责声明与开源协议
 
 1. 本项目仅用于流媒体协议解析、多线程网络传输与 Android Media3 硬件解码技术学习交流。

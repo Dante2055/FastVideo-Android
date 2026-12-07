@@ -1649,7 +1649,8 @@ class BrowserViewController(
                     t.webView.clearCache(true)
                 }
             },
-            onLanguageChanged = onLanguageChanged
+            onLanguageChanged = onLanguageChanged,
+            onOpenAboutUrl = { url -> openOrFocusOriginUrl(url) }
         )
     }
 
