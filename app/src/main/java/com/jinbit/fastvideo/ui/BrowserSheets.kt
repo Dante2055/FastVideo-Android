@@ -1157,7 +1157,7 @@ object BrowserSheets {
                 orientation = LinearLayout.VERTICAL
                 setPadding(dp(14, context), dp(12, context), dp(14, context), 0)
             }
-            val notesText = info.notes.ifBlank {
+            val notesText = info.localizedNotes().ifBlank {
                 tr("包含性能优化与体验改进。", "Includes performance improvements and bug fixes.")
             }
             body.addView(TextView(context).apply {
@@ -1218,7 +1218,7 @@ object BrowserSheets {
                         btnUpdateNow.text = tr("在浏览器打开下载页", "Open Releases in Browser")
                         btnUpdateNow.setOnClickListener {
                             session.dismiss()
-                            onOpenUrl(info.htmlUrl)
+                            onOpenUrl(info.browserFallbackUrl())
                         }
                     }
                 }
@@ -1396,7 +1396,7 @@ object BrowserSheets {
                     btnInstallUpdate.text = tr("在浏览器打开下载页", "Open Releases in Browser")
                     btnInstallUpdate.setOnClickListener {
                         session.dismiss()
-                        onOpenUrl(info.htmlUrl)
+                        onOpenUrl(info.browserFallbackUrl())
                     }
                 }
             }
@@ -1417,7 +1417,7 @@ object BrowserSheets {
             boundRelease = info
             val sz = if (info.apkSizeBytes > 0L) " (${StoragePaths.formatBytes(info.apkSizeBytes)})" else ""
             tvUpdTitle.text = tr("发现新版本 ${info.tagName}", "New version ${info.tagName} available")
-            tvUpdNotes.text = info.notes.ifBlank { tr("包含性能优化与问题修复。", "Performance improvements and fixes.") }
+            tvUpdNotes.text = info.localizedNotes().ifBlank { tr("包含性能优化与问题修复。", "Performance improvements and fixes.") }
             btnInstallUpdate.text = tr("立即下载更新$sz", "Update Now$sz")
             updateCard.visibility = View.VISIBLE
         }
@@ -1435,7 +1435,7 @@ object BrowserSheets {
             iconTint = "#18B368",
             iconBg = "#E6F8EE",
             title = tr("检查版本更新", "Check for Updates"),
-            subtitle = tr("连接 GitHub 获取最新正式版安装包", "Fetch latest signed APK from GitHub Releases"),
+            subtitle = tr("获取最新正式版（支持国内加速源自动回退）", "Fetch latest signed APK with multi-mirror fallback"),
             trailingValue = if (AppUpdater.availableUpdate.value != null) {
                 AppUpdater.availableUpdate.value!!.tagName
             } else {

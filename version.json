@@ -1,0 +1,16 @@
+{
+  "versionCode": 37,
+  "versionName": "1.4.2",
+  "tagName": "v1.4.2",
+  "apkName": "FastVideo-v1.4.2.apk",
+  "apkSize": 4711120,
+  "sha256": "064fe7258b9011d9f37472788b2cb565603522273c56edbb65aa700b94171b41",
+  "apkUrl": "https://github.com/Dante2055/FastVideo-Android/releases/download/v1.4.2/FastVideo-v1.4.2.apk",
+  "htmlUrl": "https://github.com/Dante2055/FastVideo-Android/releases/tag/v1.4.2",
+  "mirrorPrefixes": [
+    "https://ghfast.top/",
+    "https://gh-proxy.com/"
+  ],
+  "notesZh": "• 新增国内无代理网络自动更新支持：并发探测 jsDelivr / 镜像加速通道读取 version.json，下载安装包支持慢速检测与多镜像自动回退，全程流式强校验 SHA-256。",
+  "notesEn": "• Added multi-CDN update manifest check (jsDelivr fallback) and multi-mirror APK download failover with stalled-stream detection and SHA-256 verification."
+}

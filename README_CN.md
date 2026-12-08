@@ -83,7 +83,7 @@
 - **M3U8 音画分离与免重编码封装**：`HlsSniffer` 与 `HlsMuxDownloader` 支持解析 Master/Media 清单、`#EXT-X-MEDIA:TYPE=AUDIO` 独立音视频分轨、CMAF/fMP4（`#EXT-X-MAP` + `.m4s`）以及 AES-128 CBC 加密流，并通过 `MpegTsSanitizer` 剥离伪装成 PNG/JPEG/GIF 文件头的 TS 分片，在不重编码的前提下直接重封装为标准 `.mp4`；直链 `.mp4` 则通过首包 64 KB HTTP `Range` 读取 `moov/mvhd` 原子快速获取真实时长。
 - **64 片 `.pack` 索引合卷与三级坏片恢复**：断点续传模式下，每满 64 个分片会原子合并为一个带偏移索引表和 8 字节校验尾标的 `.pack` 合卷文件，消除合并阶段成千上万个 `.ts` 碎文件的读写开销；遇到异常分片时依次执行「头尾同步字节校验 → 单分片网络重拉 → 按字节偏移跳过坏片」三级恢复。
 - **高倍速解码管线**：`PlayerActivity` 启用 `MediaCodec` 异步帧队列，并按分辨率下发分档 `KEY_OPERATING_RATE`（`720P → 240fps`、`1080P → 120fps`、`4K → 60fps`），在 `≥ 4x` 高倍速下自动丢弃迟到的非参考帧避免解码器卡顿，音频侧通过 Media3 `Sonic` 时域变速算法保持人声语调自然。
-- **带校验的应用内更新**：`AppUpdater` 请求 GitHub `releases/latest` 接口，边流式下载 APK 边计算 `SHA-256` 并与 Release 说明中的哈希比对，校验通过后通过 `FileProvider` 调起系统安装器。
+- **多源加速与强校验应用内更新**：`AppUpdater` 并发探测 GitHub `releases/latest` 与 `jsDelivr` / 镜像加速通道下的 `version.json` 版本清单（国内无代理网络亦可直连检查），下载时具备慢速断流检测与多镜像自动回退能力，全程流式强校验 `SHA-256` 哈希与 APK 文件头后通过 `FileProvider` 调起系统安装器。
 
 ---
 
