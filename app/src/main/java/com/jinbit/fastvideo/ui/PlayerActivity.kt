@@ -5,8 +5,6 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.ActivityInfo
 import android.content.res.Configuration
-import android.graphics.Bitmap
-import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.ColorFilter
@@ -21,7 +19,6 @@ import android.graphics.drawable.GradientDrawable
 import android.media.AudioManager
 import android.media.MediaExtractor
 import android.media.MediaFormat
-import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
@@ -29,7 +26,6 @@ import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
 import android.text.TextUtils
-import android.util.LruCache
 import android.util.TypedValue
 import android.view.GestureDetector
 import android.view.Gravity
@@ -85,15 +81,13 @@ import com.jinbit.fastvideo.model.LocalVideoScanner
 import com.jinbit.fastvideo.model.StoragePaths
 import com.jinbit.fastvideo.model.VideoLibraryStore
 import com.jinbit.fastvideo.net.StreamingMediaSupport
+import com.jinbit.fastvideo.sniffer.HlsSniffer
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.sync.Semaphore
-import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.io.File
-import java.io.FileOutputStream
 import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.pow
@@ -167,8 +161,7 @@ class PlayerActivity : AppCompatActivity() {
     private var sortPlaylistJob: Job? = null
     private var pendingOpenDrawerWhenLoaded: Boolean = false
     private var prewarmedDrawerPool: Boolean = false
-    private val thumbDir: File by lazy { File(cacheDir, "video_thumbs").apply { mkdirs() } }
-    private val thumbDecodeSemaphore = Semaphore(3)
+    private val thumbDir: File by lazy { VideoThumbLoader.thumbDirOf(this) }
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private var isUserSeeking = false
@@ -237,7 +230,7 @@ class PlayerActivity : AppCompatActivity() {
             finish()
             return
         }
-        val uriStr = sanitizeOnlineStreamUrl(rawUriStr)
+        val uriStr = HlsSniffer.sanitizeLegacyStreamUrl(rawUriStr)
         val title = intent.getStringExtra(EXTRA_TITLE).orEmpty().ifBlank {
             Uri.parse(uriStr).lastPathSegment ?: tr("视频播放", "Video")
         }
@@ -285,7 +278,7 @@ class PlayerActivity : AppCompatActivity() {
         val headers = parseHeadersJson(intent.getStringExtra(EXTRA_HEADERS_JSON))
         val rawAudioUri = intent.getStringExtra(EXTRA_AUDIO_URI)?.trim()?.takeIf { it.isNotBlank() }
         currentUriStr = uriStr
-        currentAudioUriStr = rawAudioUri?.let { sanitizeOnlineStreamUrl(it) }
+        currentAudioUriStr = rawAudioUri?.let { HlsSniffer.sanitizeLegacyStreamUrl(it) }
         currentIsHls = isHls
         currentHeaders = headers
         userOverrodeOrientation = false
@@ -317,14 +310,6 @@ class PlayerActivity : AppCompatActivity() {
                 isEnabled = true
             }
         })
-    }
-
-    private fun sanitizeOnlineStreamUrl(url: String): String {
-        val cctvMatch = Regex("https?://[^/]+/asp/(?:h5e|enc|enc2)/hls/(.+)").find(url)
-        if (cctvMatch != null) {
-            return "https://newcntv.qcloudcdn.com/asp/hls/${cctvMatch.groupValues[1].substringBefore('?')}"
-        }
-        return url
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
@@ -1874,19 +1859,7 @@ class PlayerActivity : AppCompatActivity() {
                 val warmStart = (centerIdx - 5).coerceAtLeast(0)
                 val warmEnd = (centerIdx + 8).coerceAtMost(sorted.lastIndex)
                 if (sorted.isNotEmpty() && warmStart <= warmEnd) {
-                    for (i in warmStart..warmEnd) {
-                        val v = sorted[i]
-                        val p = v.file.absolutePath
-                        if (VideoLibraryStore.sharedThumbCache.get(p) != null) continue
-                        val cf = File(thumbDir, "th_${p.hashCode()}_${v.sizeBytes}.jpg")
-                        if (cf.exists()) {
-                            val bmp = BitmapFactory.decodeFile(cf.absolutePath)
-                            if (bmp != null) {
-                                bmp.prepareToDraw()
-                                VideoLibraryStore.sharedThumbCache.put(p, bmp)
-                            }
-                        }
-                    }
+                    VideoThumbLoader.warmDiskCachedThumbs(thumbDir, sorted.subList(warmStart, warmEnd + 1))
                 }
 
                 LoadedPlaylistResult(
@@ -2336,21 +2309,7 @@ class PlayerActivity : AppCompatActivity() {
         }
 
         private fun bindResolutionBadge(res: String) {
-            if (res.isBlank()) {
-                tvResBadge.visibility = View.GONE
-                return
-            }
-            tvResBadge.text = res
-            val strokePx = dp(1).coerceAtLeast(1)
-            val (textColor, fillColor, strokeColor) = when (res) {
-                "4K", "2K" -> Triple(0xFFFFD166.toInt(), 0xCC0D1117.toInt(), 0x55FFD166)
-                "1080P" -> Triple(0xFF38F29B.toInt(), 0xCC0B1411.toInt(), 0x5022E58A)
-                else -> Triple(0xFFE6ECF2.toInt(), 0xC80E1318.toInt(), 0x36FFFFFF)
-            }
-            tvResBadge.setTextColor(textColor)
-            resBadgeBg.setColor(fillColor)
-            resBadgeBg.setStroke(strokePx, strokeColor)
-            tvResBadge.visibility = View.VISIBLE
+            VideoThumbLoader.bindResolutionBadge(tvResBadge, resBadgeBg, res, dp(1))
         }
 
         private fun bindDurationAndProgress(durMs: Long, resumeMs: Long) {
@@ -2378,96 +2337,12 @@ class PlayerActivity : AppCompatActivity() {
         private fun loadDrawerThumbAsync(item: LocalVideoItem): Job {
             val path = item.file.absolutePath
             return lifecycleScope.launch {
-                val (bmp, durMs, resLabel) = withContext(Dispatchers.IO) {
-                    val cacheFile = File(thumbDir, "th_${path.hashCode()}_${item.sizeBytes}.jpg")
-                    val cachedMeta = DownloadRepository.getCachedVideoMeta(path, item.sizeBytes)
-                    val hasFullMeta = cachedMeta != null && (cachedMeta.durationMs > 0L || cachedMeta.resolution.isNotBlank())
-                    var dur = cachedMeta?.durationMs?.takeIf { it > 0L }
-                        ?: VideoLibraryStore.sharedDurationCache[path]
-                        ?: item.durationMs
-                    var res = cachedMeta?.resolution.orEmpty().ifBlank { item.resolution }
-                    var probedLand: Boolean? = cachedMeta?.isLandscape
-                    var bitmap: Bitmap? = VideoLibraryStore.sharedThumbCache.get(path) ?: if (cacheFile.exists()) {
-                        BitmapFactory.decodeFile(cacheFile.absolutePath)
-                    } else null
-
-                    if (bitmap == null || (dur <= 0L && !hasFullMeta)) {
-                        thumbDecodeSemaphore.withPermit {
-                            val mmr = MediaMetadataRetriever()
-                            try {
-                                mmr.setDataSource(path)
-                                if (dur <= 0L) {
-                                    dur = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
-                                }
-                                var vw = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: 0
-                                var vh = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 0
-                                val vrot = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull() ?: 0
-                                val rotNorm = ((vrot % 360) + 360) % 360
-                                val swapAxes = (rotNorm == 90 || rotNorm == 270)
-                                if (bitmap == null || vw <= 0 || vh <= 0) {
-                                    val frameAt = if (dur > 20_000L) 10_000_000L else 1_000_000L
-                                    val dispW0 = if (swapAxes) vh else vw
-                                    val dispH0 = if (swapAxes) vw else vh
-                                    val targetW = 320
-                                    val targetH = if (dispW0 > 0 && dispH0 > 0) {
-                                        ((dispH0.toFloat() / dispW0) * targetW).toInt().coerceAtLeast(180)
-                                    } else 180
-                                    val scaled = if (dispW0 > 0 && dispH0 > 0) {
-                                        mmr.getScaledFrameAtTime(frameAt, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, targetW, targetH)
-                                    } else {
-                                        val raw = mmr.getFrameAtTime(frameAt, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
-                                        if (raw != null) {
-                                            vw = raw.width
-                                            vh = raw.height
-                                            val h2 = ((vh.toFloat() / vw.coerceAtLeast(1)) * targetW).toInt().coerceAtLeast(180)
-                                            val s = Bitmap.createScaledBitmap(raw, targetW, h2, true)
-                                            if (s !== raw) raw.recycle()
-                                            s
-                                        } else null
-                                    }
-                                    if (scaled != null && bitmap == null) {
-                                        bitmap = scaled
-                                        FileOutputStream(cacheFile).use { fos ->
-                                            scaled.compress(Bitmap.CompressFormat.JPEG, 78, fos)
-                                        }
-                                    }
-                                }
-                                val dispW = if (swapAxes) vh else vw
-                                val dispH = if (swapAxes) vw else vh
-                                if (dispW > 0 && dispH > 0) {
-                                    probedLand = dispW > dispH
-                                }
-                                val computedRes = StoragePaths.resolutionLabelOf(vw, vh)
-                                if (computedRes.isNotBlank()) {
-                                    res = computedRes
-                                }
-                            } catch (_: Exception) {
-                            } finally {
-                                try { mmr.release() } catch (_: Exception) {}
-                            }
-                        }
-                    }
-                    if (res.isBlank()) {
-                        res = StoragePaths.guessResolutionFromName(item.name)
-                    }
-                    bitmap?.prepareToDraw()
-                    DownloadRepository.putCachedVideoMeta(path, item.sizeBytes, dur.coerceAtLeast(0L), res, probedLand)
-                    Triple(bitmap, dur, res)
-                }
-
-                if (bmp != null) VideoLibraryStore.sharedThumbCache.put(path, bmp)
-                if (durMs > 0L) {
-                    VideoLibraryStore.sharedDurationCache[path] = durMs
-                    item.durationMs = durMs
-                }
-                if (resLabel.isNotBlank()) {
-                    item.resolution = resLabel
-                }
+                val loaded = VideoThumbLoader.loadThumbAndMeta(thumbDir, item)
                 if (boundPath == path) {
-                    if (bmp != null) ivThumb.setImageBitmap(bmp)
+                    if (loaded.bitmap != null) ivThumb.setImageBitmap(loaded.bitmap)
                     bindResolutionBadge(item.resolution)
                     val resumeMs = DownloadRepository.getResumePosition(path)
-                    bindDurationAndProgress(durMs, resumeMs)
+                    bindDurationAndProgress(loaded.durationMs, resumeMs)
                 }
             }
         }

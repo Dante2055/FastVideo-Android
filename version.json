@@ -1,16 +1,16 @@
 {
-  "versionCode": 38,
-  "versionName": "1.4.3",
-  "tagName": "v1.4.3",
-  "apkName": "FastVideo-v1.4.3.apk",
-  "apkSize": 4752515,
-  "sha256": "b04ccc686c2c674223bfb5baa4f142efb0fd0e362e6e7851d3090acaf900179a",
-  "apkUrl": "https://github.com/Dante2055/FastVideo-Android/releases/download/v1.4.3/FastVideo-v1.4.3.apk",
-  "htmlUrl": "https://github.com/Dante2055/FastVideo-Android/releases/tag/v1.4.3",
+  "versionCode": 39,
+  "versionName": "1.5.0",
+  "tagName": "v1.5.0",
+  "apkName": "FastVideo-v1.5.0.apk",
+  "apkSize": 4742273,
+  "sha256": "b87efda2c94c797a4662f52666057e90015aaef9ddfe3c941ddd289ae8cd03d4",
+  "apkUrl": "https://github.com/Dante2055/FastVideo-Android/releases/download/v1.5.0/FastVideo-v1.5.0.apk",
+  "htmlUrl": "https://github.com/Dante2055/FastVideo-Android/releases/tag/v1.5.0",
   "mirrorPrefixes": [
     "https://ghfast.top/",
     "https://gh-proxy.com/"
   ],
-  "notesZh": "• 本地视频库持久化索引与增量同步：秒开千部级视频库，切页零卡顿\n• 播放页列表零阻塞重构：共享内存快照与缩略图缓存，秒开顺滑滚动\n• 智能视频方向匹配：竖屏视频直开竖屏满屏、横屏视频自动横屏，右下角随时手动切换\n• 升级双向分组排序菜单：支持日期、大小与自然名称升降序切换",
-  "notesEn": "• Persistent binary video library index with incremental sync for instant large-library loading\n• Zero-stall player playlist drawer sharing in-memory catalog & GPU-prepared thumbnails\n• Auto aspect-ratio orientation (portrait videos open directly in portrait, landscape videos auto-rotate) with manual toggle\n• Grouped bidirectional sort menu (Date, Size, Natural Name ascending/descending)"
+  "notesZh": "• 流式直写引擎升级：滑动窗口防死锁队列与运行期原地挂起续传，中途暂停不丢已下载进度\n• 下载队列原子落盘与自检：临时文件同步刷盘替换，防止异常强杀导致任务丢失或进度虚标\n• 全通道更新包安全强校验：直连与镜像线路统一强制 64 位 SHA-256 摘要校验\n• 架构模块化与后台省电优化：非活跃标签页自动冻结轮询、抽离共享缩略图加载器并按职责拆分弹窗模块",
+  "notesEn": "• Upgraded stream-direct mux engine: deadlock-free sliding-window queue and in-place pause/resume without losing progress\n• Atomic task list persistence (.tmp + fsync + rename) and honest cold-start cache verification\n• Mandatory 64-hex SHA-256 checksum verification across all direct and mirror APK update channels\n• Modular UI architecture & battery optimization: background WebView timer freezing, shared thumbnail loader, and domain-split sheet modules"
 }

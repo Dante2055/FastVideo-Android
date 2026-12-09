@@ -173,6 +173,8 @@ class BrowserViewController(
     private val tabs = ArrayList<TabSession>()
     private var activeTabIndex = 0
     private var tabIdSeq = 1
+    private var isActivityResumed: Boolean = true
+    private var isBrowserNavSelected: Boolean = true
 
     private lateinit var topBar: LinearLayout
     private lateinit var urlInput: EditText
@@ -641,10 +643,6 @@ class BrowserViewController(
     private fun refreshBookmarksGrid() {
         bookmarksGrid.removeAllViews()
         val items = DownloadRepository.getBookmarks()
-        val brandPalette = arrayOf(
-            "#18B368", "#3B82F6", "#F97316", "#EC4899",
-            "#8B5CF6", "#0EA5E9", "#E11D48", "#14B8A6"
-        )
         items.forEachIndexed { idx, item ->
             val card = LinearLayout(context).apply {
                 orientation = LinearLayout.VERTICAL
@@ -978,7 +976,7 @@ class BrowserViewController(
         val doSweep = if (runInitialSweep) "true" else "false"
         val js = """
             (function() {
-                var AD_RE = /tsyndicate|tscprts|doppio|bcrncdn|strpst|stripst|stripchat|xlivrdr|myavlive|rmhfrtnd|mnaspm|chaturbate|highwebmedia|bongacams|livejasmin|awempire|naiadsystems|lovense|exoclick|exosrv|magsrv|realsrv|juicyads|jads\.co|adsterra|clickadilla|trafficjunky|adtng|trafficstars|popads|popcash|hilltopads|carettareagent|pallingwiddergypsied|mistymeat|kosher-replacement|illexamination|\?iframeId=|spot_id=|\/api\/cams/i;
+                var AD_RE = /${AdBlocker.jsAdRegexPattern}/i;
                 var NAV_AD_RE = /\/out\/|aff_id=|popunder=|utm_medium=cams|utm_campaign=cams/i;
 
                 try {
@@ -1369,6 +1367,35 @@ class BrowserViewController(
         }
     }
 
+    fun onHostPause() {
+        isActivityResumed = false
+        pauseAllWebMedia()
+        syncTabWebViewLifecycles()
+    }
+
+    fun onHostResume(isBrowserSelected: Boolean) {
+        isActivityResumed = true
+        isBrowserNavSelected = isBrowserSelected
+        syncTabWebViewLifecycles()
+    }
+
+    fun setBrowserTabSelected(selected: Boolean) {
+        isBrowserNavSelected = selected
+        syncTabWebViewLifecycles()
+    }
+
+    private fun syncTabWebViewLifecycles() {
+        tabs.forEachIndexed { idx, t ->
+            val isActiveTab = (idx == activeTabIndex) && !t.isHomeVisible
+            val shouldRun = isActivityResumed && isActiveTab && (isBrowserNavSelected || t.isLoading)
+            if (shouldRun) {
+                t.webView.onResume()
+            } else {
+                t.webView.onPause()
+            }
+        }
+    }
+
     private fun pauseWebViewMedia(wv: WebView) {
         try {
             wv.evaluateJavascript(
@@ -1489,6 +1516,7 @@ class BrowserViewController(
             updateUrlActionIcons(urlInput.hasFocus())
             updateSniffIndicators(tab.sniffer.getGroups(), false)
         }
+        syncTabWebViewLifecycles()
     }
 
     private fun updateSniffIndicators(groups: List<SniffedMediaGroup>, newlyFound: Boolean) {
@@ -1590,6 +1618,7 @@ class BrowserViewController(
                     val removed = tabs.removeAt(which)
                     removed.connectWatchdog?.let { mainHandler.removeCallbacks(it) }
                     pauseWebViewMedia(removed.webView)
+                    removed.sniffer.close()
                     removed.webView.destroy()
                     if (which < activeTabIndex) {
                         activeTabIndex--
@@ -1608,6 +1637,7 @@ class BrowserViewController(
                     if (t.id != keep.id) {
                         t.connectWatchdog?.let { mainHandler.removeCallbacks(it) }
                         pauseWebViewMedia(t.webView)
+                        t.sniffer.close()
                         t.webView.destroy()
                         iter.remove()
                     }

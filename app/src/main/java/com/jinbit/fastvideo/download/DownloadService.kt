@@ -33,6 +33,7 @@ class DownloadService : Service() {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val activeJobs = ConcurrentHashMap<String, Job>()
+    private val pauseGates = ConcurrentHashMap<String, HlsMuxDownloader.TaskPauseGate>()
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -57,13 +58,29 @@ class DownloadService : Service() {
 
     private fun startTaskJob(taskId: String, forceRestart: Boolean = false) {
         if (forceRestart) {
+            pauseGates.remove(taskId)?.resume()
             activeJobs.remove(taskId)?.cancel()
         } else if (activeJobs.containsKey(taskId)) {
+            val existingGate = pauseGates[taskId]
+            if (existingGate != null && existingGate.isPaused && activeJobs[taskId]?.isActive == true) {
+                val resumed = DownloadRepository.updateTask(taskId, persist = true) {
+                    it.copy(status = TaskStatus.DOWNLOADING, statusHint = "", errorMessage = "", speedBytesPerSec = 0L)
+                } ?: return
+                val curThreads = DownloadRepository.threadCount.value
+                promoteForeground(
+                    resumed.title,
+                    tr("${resumed.progressPercent}% · 正在继续下载 (${curThreads}线程)...", "${resumed.progressPercent}% · Resuming (${curThreads}T)...")
+                )
+                existingGate.resume()
+            }
             return
         }
         val initialTask = DownloadRepository.updateTask(taskId, persist = true) {
             it.copy(status = TaskStatus.DOWNLOADING, statusHint = "", errorMessage = "", speedBytesPerSec = 0L)
         } ?: return
+
+        val pauseGate = HlsMuxDownloader.TaskPauseGate()
+        pauseGates[taskId] = pauseGate
 
         val initThreads = DownloadRepository.threadCount.value
         promoteForeground(
@@ -87,6 +104,10 @@ class DownloadService : Service() {
                     val delta = (curNet - lastNetSnapshot).coerceAtLeast(0L)
                     lastSpeedTime = now
                     lastNetSnapshot = curNet
+                    if (pauseGate.isPaused) {
+                        currentSpeedBps.set(0L)
+                        continue
+                    }
                     val spd = (delta * 1000L) / dt
                     currentSpeedBps.set(spd)
                     DownloadRepository.updateTask(taskId, persist = false) { cur ->
@@ -101,6 +122,7 @@ class DownloadService : Service() {
                     task = initialTask,
                     concurrency = DownloadRepository.threadCount.value,
                     concurrencyProvider = { DownloadRepository.threadCount.value },
+                    pauseGate = pauseGate,
                     callback = object : HlsMuxDownloader.ProgressCallback {
                         override fun onProgress(
                             completedSegs: Int,
@@ -113,6 +135,18 @@ class DownloadService : Service() {
                         ) {
                             if (networkDeltaBytes > 0L) {
                                 netBytesAccum.addAndGet(networkDeltaBytes)
+                            }
+                            if (pauseGate.isPaused) {
+                                DownloadRepository.updateTask(taskId, persist = false) { cur ->
+                                    cur.copy(
+                                        completedSegments = maxOf(cur.completedSegments, completedSegs),
+                                        totalSegments = if (totalSegs > 0) totalSegs else cur.totalSegments,
+                                        downloadedBytes = maxOf(cur.downloadedBytes, downloadedBytes),
+                                        totalBytes = if (totalBytes > 0L) totalBytes else cur.totalBytes,
+                                        speedBytesPerSec = 0L
+                                    )
+                                }
+                                return
                             }
                             val now = System.currentTimeMillis()
                             if (statusHint.isEmpty() && !isMuxing &&
@@ -135,17 +169,21 @@ class DownloadService : Service() {
                             val nextStatus = if (isMuxing) TaskStatus.MUXING else TaskStatus.DOWNLOADING
                             val shouldPersistCheckpoint = totalSegs > 0 && completedSegs > 0 && completedSegs % 20 == 0
                             val updated = DownloadRepository.updateTask(taskId, persist = shouldPersistCheckpoint) { cur ->
-                                cur.copy(
-                                    status = nextStatus,
-                                    completedSegments = completedSegs,
-                                    totalSegments = totalSegs,
-                                    downloadedBytes = downloadedBytes,
-                                    totalBytes = if (totalBytes > 0L) totalBytes else cur.totalBytes,
-                                    speedBytesPerSec = if (isMuxing) 0L else currentSpeedBps.get(),
-                                    statusHint = statusHint
-                                )
+                                if (pauseGate.isPaused || cur.status == TaskStatus.PAUSED) {
+                                    cur
+                                } else {
+                                    cur.copy(
+                                        status = nextStatus,
+                                        completedSegments = completedSegs,
+                                        totalSegments = totalSegs,
+                                        downloadedBytes = downloadedBytes,
+                                        totalBytes = if (totalBytes > 0L) totalBytes else cur.totalBytes,
+                                        speedBytesPerSec = if (isMuxing) 0L else currentSpeedBps.get(),
+                                        statusHint = statusHint
+                                    )
+                                }
                             }
-                            if (updated != null) {
+                            if (updated != null && !pauseGate.isPaused && updated.status != TaskStatus.PAUSED) {
                                 val sub = when {
                                     statusHint.isNotBlank() -> "${updated.progressPercent}% · $statusHint"
                                     else -> {
@@ -191,6 +229,7 @@ class DownloadService : Service() {
                 }
             } finally {
                 speedTicker.cancel()
+                pauseGates.remove(taskId)
                 activeJobs.remove(taskId)
                 checkStopForeground()
             }
@@ -200,21 +239,33 @@ class DownloadService : Service() {
 
     private fun pauseTaskJob(taskId: String) {
         DownloadRepository.updateTask(taskId, persist = true) { cur ->
-            cur.copy(status = TaskStatus.PAUSED, speedBytesPerSec = 0L)
+            cur.copy(status = TaskStatus.PAUSED, speedBytesPerSec = 0L, statusHint = "")
         }
-        activeJobs.remove(taskId)?.cancel()
+        val gate = pauseGates[taskId]
+        if (gate != null && activeJobs[taskId]?.isActive == true) {
+            gate.pause()
+        } else {
+            pauseGates.remove(taskId)
+            activeJobs.remove(taskId)?.cancel()
+        }
         checkStopForeground()
     }
 
     private fun cancelTaskJob(taskId: String, deleteFile: Boolean) {
+        pauseGates.remove(taskId)?.resume()
         activeJobs.remove(taskId)?.cancel()
         DownloadRepository.removeTask(taskId, deleteFile)
         checkStopForeground()
     }
 
     private fun checkStopForeground() {
-        if (activeJobs.isEmpty()) {
+        val hasUnpausedRunning = activeJobs.entries.any { (id, job) ->
+            job.isActive && pauseGates[id]?.isPaused != true
+        }
+        if (!hasUnpausedRunning) {
             stopForeground(STOP_FOREGROUND_REMOVE)
+        }
+        if (activeJobs.isEmpty()) {
             stopSelf()
         }
     }

@@ -151,12 +151,13 @@ class MainActivity : AppCompatActivity() {
 
     override fun onPause() {
         super.onPause()
-        // Always pause background webpage media when leaving MainActivity (e.g. entering PlayerActivity!)
-        browserController.pauseAllWebMedia()
+        // Always pause background webpage media & timers when leaving MainActivity (e.g. entering PlayerActivity!)
+        browserController.onHostPause()
     }
 
     override fun onResume() {
         super.onResume()
+        browserController.onHostResume(isBrowserSelected = (currentTab == 0))
         AppUpdater.resumePendingInstallIfAllowed(this)
         if (currentTab == 1) downloadsController.refreshStorageLabel()
         if (currentTab == 2) videosController.onHostResume()
@@ -314,6 +315,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         currentTab = next
+        browserController.setBrowserTabSelected(next == 0)
         if (currentTab != 0) {
             tabsPromotedToResident = true
         }

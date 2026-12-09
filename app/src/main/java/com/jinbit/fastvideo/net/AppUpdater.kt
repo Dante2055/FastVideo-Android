@@ -312,6 +312,7 @@ object AppUpdater {
         var apkName = ""
         var apkUrl = ""
         var apkSize = 0L
+        var assetDigestSha = ""
         val assets = obj.optJSONArray("assets")
         if (assets != null) {
             for (i in 0 until assets.length()) {
@@ -322,6 +323,11 @@ object AppUpdater {
                     apkName = name
                     apkUrl = dl
                     apkSize = a.optLong("size", 0L)
+                    val rawDigest = a.optString("digest").trim()
+                    if (rawDigest.startsWith("sha256:", ignoreCase = true)) {
+                        val hex = rawDigest.substringAfter(':').trim().lowercase()
+                        if (isValidSha256Hex(hex)) assetDigestSha = hex
+                    }
                     break
                 }
             }
@@ -331,7 +337,9 @@ object AppUpdater {
             apkUrl = "$GITHUB_REPO_URL/releases/download/$tagName/$apkName"
         }
         val shaMatch = Regex("(?i)SHA-256[^0-9a-fA-F]*([0-9a-fA-F]{64})")
-            .find(bodyNotes)?.groupValues?.getOrNull(1)?.lowercase().orEmpty()
+            .find(bodyNotes)?.groupValues?.getOrNull(1)?.lowercase()
+            ?.takeIf { isValidSha256Hex(it) }
+            ?: assetDigestSha
 
         return ReleaseInfo(
             tagName = tagName,
@@ -423,18 +431,33 @@ object AppUpdater {
         }
     }
 
+    private val SHA256_HEX_REGEX = Regex("^[0-9a-fA-F]{64}$")
+
+    internal fun isValidSha256Hex(sha256: String): Boolean =
+        SHA256_HEX_REGEX.matches(sha256.trim())
+
     suspend fun downloadUpdateApk(
         context: Context,
         info: ReleaseInfo,
         onProgress: (downloadedBytes: Long, totalBytes: Long) -> Unit
     ): Result<File> = withContext(Dispatchers.IO) {
         runCatching {
+            val expectedSha = info.sha256.trim().lowercase()
+            if (!isValidSha256Hex(expectedSha)) {
+                throw IOException(
+                    tr(
+                        "该版本缺少有效的 SHA-256 校验摘要，请前往浏览器下载页核验安装",
+                        "Missing valid SHA-256 checksum; please download from browser Releases page"
+                    )
+                )
+            }
+
             val updatesDir = File(context.cacheDir, "updates").apply { mkdirs() }
             val safeName = info.apkName.replace(Regex("[^a-zA-Z0-9._-]"), "_")
             val targetFile = File(updatesDir, safeName)
             if (targetFile.exists() && targetFile.length() > 500_000L && hasValidApkHeader(targetFile)) {
                 val sizeOk = (info.apkSizeBytes <= 0L || targetFile.length() == info.apkSizeBytes)
-                val hashOk = (info.sha256.isBlank() || sha256OfFile(targetFile).equals(info.sha256, ignoreCase = true))
+                val hashOk = sha256OfFile(targetFile).equals(expectedSha, ignoreCase = true)
                 if (sizeOk && hashOk) {
                     onProgress(targetFile.length(), targetFile.length())
                     return@runCatching targetFile
@@ -457,18 +480,12 @@ object AppUpdater {
             for (candidateUrl in candidates) {
                 coroutineContext.ensureActive()
                 if (partFile.exists()) partFile.delete()
-                val isOfficialGithub = candidateUrl.startsWith("https://github.com/")
-                if (!isOfficialGithub && info.sha256.isBlank()) {
-                    // Never trust a third-party mirror if no authoritative SHA-256 digest was published
-                    errors.add("Mirror skipped (missing SHA-256)")
-                    continue
-                }
                 try {
                     downloadFromSingleUrl(
                         url = candidateUrl,
                         partFile = partFile,
                         expectedSize = info.apkSizeBytes,
-                        expectedSha256 = info.sha256,
+                        expectedSha256 = expectedSha,
                         onProgress = onProgress
                     )
                     if (targetFile.exists()) targetFile.delete()
@@ -543,13 +560,15 @@ object AppUpdater {
             if (downloaded < 500_000L || !hasValidApkHeader(partFile)) {
                 throw IOException(tr("返回文件不是有效安装包", "Invalid APK payload"))
             }
-            if (expectedSha256.isNotBlank()) {
-                val actualSha = digest.digest().joinToString("") { "%02x".format(it) }
-                if (!actualSha.equals(expectedSha256, ignoreCase = true)) {
-                    throw IOException(tr("安装包 SHA-256 校验不匹配", "APK SHA-256 checksum mismatch"))
-                }
-            } else if (expectedSize > 0L && downloaded != expectedSize) {
+            if (expectedSize > 0L && downloaded != expectedSize) {
                 throw IOException("Incomplete APK size ($downloaded / $expectedSize)")
+            }
+            if (!isValidSha256Hex(expectedSha256)) {
+                throw IOException(tr("缺少安装包 SHA-256 校验值", "Missing expected SHA-256 checksum"))
+            }
+            val actualSha = digest.digest().joinToString("") { "%02x".format(it) }
+            if (!actualSha.equals(expectedSha256, ignoreCase = true)) {
+                throw IOException(tr("安装包 SHA-256 校验不匹配", "APK SHA-256 checksum mismatch"))
             }
             onProgress(downloaded, total.takeIf { it > 0L } ?: downloaded)
         }
@@ -662,7 +681,7 @@ object AppUpdater {
         return md.digest().joinToString("") { "%02x".format(it) }
     }
 
-    private fun isNewerVersion(remote: String, local: String): Boolean {
+    internal fun isNewerVersion(remote: String, local: String): Boolean {
         val rParts = parseVersionParts(remote)
         val lParts = parseVersionParts(local)
         val maxLen = maxOf(rParts.size, lParts.size)

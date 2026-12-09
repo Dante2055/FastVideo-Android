@@ -6,12 +6,19 @@ import com.jinbit.fastvideo.model.BookmarkItem
 import com.jinbit.fastvideo.model.CachedVideoMeta
 import com.jinbit.fastvideo.model.DownloadTask
 import com.jinbit.fastvideo.model.TaskStatus
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.io.FileOutputStream
 import java.util.concurrent.ConcurrentHashMap
 
 object DownloadRepository {
@@ -20,6 +27,10 @@ object DownloadRepository {
     private lateinit var metaPrefs: SharedPreferences
     private lateinit var tasksFile: File
     private val videoMetaMemCache = ConcurrentHashMap<String, CachedVideoMeta>()
+    private val tasksDiskLock = Any()
+    private val persistScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    @Volatile
+    private var checkpointPersistJob: Job? = null
 
     private val _tasks = MutableStateFlow<List<DownloadTask>>(emptyList())
     val tasks: StateFlow<List<DownloadTask>> = _tasks.asStateFlow()
@@ -88,8 +99,10 @@ object DownloadRepository {
         prefs.edit().putBoolean("scan_hidden_nomedia_dirs", enabled).apply()
     }
 
-    fun getAppLanguage(): String =
-        prefs.getString("app_language_mode", "system").orEmpty().ifBlank { "system" }
+    fun getAppLanguage(): String {
+        if (!::prefs.isInitialized) return "system"
+        return prefs.getString("app_language_mode", "system").orEmpty().ifBlank { "system" }
+    }
 
     fun setAppLanguage(mode: String) {
         val valid = when (mode) {
@@ -191,8 +204,9 @@ object DownloadRepository {
         } else {
             list.add(0, fresh)
         }
-        _tasks.value = list.toList()
-        if (persist) saveTasksLocked(list)
+        val snapshot = list.toList()
+        _tasks.value = snapshot
+        if (persist) persistTasksNow(snapshot)
     }
 
     @Synchronized
@@ -200,10 +214,21 @@ object DownloadRepository {
         val list = _tasks.value.toMutableList()
         val idx = list.indexOfFirst { it.id == taskId }
         if (idx < 0) return null
-        val updated = transform(list[idx])
+        val prev = list[idx]
+        val updated = transform(prev)
         list[idx] = updated
-        _tasks.value = list.toList()
-        if (persist) saveTasksLocked(list)
+        val snapshot = list.toList()
+        _tasks.value = snapshot
+        if (persist) {
+            val isCriticalStateChange = prev.status != updated.status ||
+                prev.targetPath != updated.targetPath ||
+                updated.status != TaskStatus.DOWNLOADING
+            if (isCriticalStateChange) {
+                persistTasksNow(snapshot)
+            } else {
+                scheduleThrottledCheckpoint()
+            }
+        }
         return updated
     }
 
@@ -212,8 +237,9 @@ object DownloadRepository {
         val list = _tasks.value.toMutableList()
         val removed = list.firstOrNull { it.id == taskId }
         list.removeAll { it.id == taskId }
-        _tasks.value = list
-        saveTasksLocked(list)
+        val snapshot = list.toList()
+        _tasks.value = snapshot
+        persistTasksNow(snapshot)
         if (deleteFile && removed != null) {
             File(removed.targetPath).delete()
             File("${removed.targetPath}.part").delete()
@@ -373,10 +399,11 @@ object DownloadRepository {
 
     @Synchronized
     private fun loadTasks() {
-        if (!tasksFile.exists()) return
+        val rawJson = readTextWithAtomicFallback(tasksFile) ?: return
         try {
-            val arr = JSONArray(tasksFile.readText())
+            val arr = parseTasksJsonOrFallback(rawJson, tasksFile) ?: return
             val list = ArrayList<DownloadTask>(arr.length())
+            var needsResave = false
             for (i in 0 until arr.length()) {
                 val o = arr.getJSONObject(i)
                 val hdrObj = o.optJSONObject("headers")
@@ -388,74 +415,161 @@ object DownloadRepository {
                         hdrs[k] = hdrObj.optString(k)
                     }
                 }
+                val rawStatusStr = o.optString("status", "PAUSED")
                 var status = try {
-                    TaskStatus.valueOf(o.optString("status", "PAUSED"))
+                    TaskStatus.valueOf(rawStatusStr)
                 } catch (_: Exception) {
                     TaskStatus.PAUSED
                 }
                 if (status == TaskStatus.DOWNLOADING || status == TaskStatus.MUXING || status == TaskStatus.QUEUED) {
                     status = TaskStatus.PAUSED
+                    needsResave = true
                 }
                 val tgtPath = o.getString("targetPath")
                 val tgtFile = File(tgtPath)
                 if (status != TaskStatus.COMPLETED && tgtFile.exists() && tgtFile.length() > 0L) {
                     status = TaskStatus.COMPLETED
+                    needsResave = true
+                }
+                var loadedCompletedSegs = o.optInt("completedSegments", 0)
+                var loadedDownloadedBytes = if (status == TaskStatus.COMPLETED && tgtFile.exists()) {
+                    tgtFile.length()
+                } else {
+                    o.optLong("downloadedBytes", 0L)
+                }
+                val candidate = DownloadTask(
+                    id = o.getString("id"),
+                    title = o.optString("title"),
+                    resolutionLabel = o.optString("resolutionLabel"),
+                    sourceUrl = o.getString("sourceUrl"),
+                    audioUrl = o.optString("audioUrl", "").takeIf { it.isNotBlank() },
+                    pageUrl = o.optString("pageUrl", ""),
+                    isHls = o.optBoolean("isHls", true),
+                    headers = hdrs,
+                    targetPath = tgtPath,
+                    status = status,
+                    totalSegments = o.optInt("totalSegments", 0),
+                    completedSegments = loadedCompletedSegs,
+                    downloadedBytes = loadedDownloadedBytes,
+                    totalBytes = if (status == TaskStatus.COMPLETED && tgtFile.exists()) tgtFile.length() else o.optLong("totalBytes", 0L),
+                    speedBytesPerSec = 0L,
+                    errorMessage = if (status == TaskStatus.COMPLETED) "" else o.optString("errorMessage", ""),
+                    createdAt = o.optLong("createdAt", System.currentTimeMillis())
+                )
+                if (status != TaskStatus.COMPLETED &&
+                    (loadedCompletedSegs > 0 || loadedDownloadedBytes > 0L) &&
+                    !HlsMuxDownloader.hasResumableCacheOnDisk(appContext, candidate)
+                ) {
+                    loadedCompletedSegs = 0
+                    loadedDownloadedBytes = 0L
+                    needsResave = true
                 }
                 list.add(
-                    DownloadTask(
-                        id = o.getString("id"),
-                        title = o.optString("title"),
-                        resolutionLabel = o.optString("resolutionLabel"),
-                        sourceUrl = o.getString("sourceUrl"),
-                        audioUrl = o.optString("audioUrl", "").takeIf { it.isNotBlank() },
-                        pageUrl = o.optString("pageUrl", ""),
-                        isHls = o.optBoolean("isHls", true),
-                        headers = hdrs,
-                        targetPath = tgtPath,
-                        status = status,
-                        totalSegments = o.optInt("totalSegments", 0),
-                        completedSegments = o.optInt("completedSegments", 0),
-                        downloadedBytes = if (status == TaskStatus.COMPLETED && tgtFile.exists()) tgtFile.length() else o.optLong("downloadedBytes", 0L),
-                        totalBytes = if (status == TaskStatus.COMPLETED && tgtFile.exists()) tgtFile.length() else o.optLong("totalBytes", 0L),
-                        speedBytesPerSec = 0L,
-                        errorMessage = if (status == TaskStatus.COMPLETED) "" else o.optString("errorMessage", ""),
-                        createdAt = o.optLong("createdAt", System.currentTimeMillis())
-                    )
+                    if (loadedCompletedSegs == candidate.completedSegments && loadedDownloadedBytes == candidate.downloadedBytes) {
+                        candidate
+                    } else {
+                        candidate.copy(completedSegments = 0, downloadedBytes = 0L)
+                    }
                 )
             }
-            _tasks.value = list
+            val snapshot = list.toList()
+            _tasks.value = snapshot
+            if (needsResave) {
+                persistTasksNow(snapshot)
+            }
         } catch (_: Exception) {
         }
     }
 
-    private fun saveTasksLocked(list: List<DownloadTask>) {
+    private fun parseTasksJsonOrFallback(primaryText: String, targetFile: File): JSONArray? {
+        runCatching { return JSONArray(primaryText) }
+        val tmpFile = File(targetFile.parentFile, "${targetFile.name}.tmp")
+        if (tmpFile.exists() && tmpFile.length() > 0L) {
+            return runCatching { JSONArray(tmpFile.readText(Charsets.UTF_8)) }.getOrNull()
+        }
+        return null
+    }
+
+    private fun scheduleThrottledCheckpoint() {
+        if (checkpointPersistJob?.isActive == true) return
+        checkpointPersistJob = persistScope.launch {
+            delay(1500L)
+            persistTasksToDisk(_tasks.value)
+        }
+    }
+
+    private fun persistTasksNow(snapshot: List<DownloadTask>) {
+        checkpointPersistJob?.cancel()
+        checkpointPersistJob = null
+        if (!::tasksFile.isInitialized) return
+        persistTasksToDisk(snapshot)
+    }
+
+    private fun persistTasksToDisk(list: List<DownloadTask>) {
+        if (!::tasksFile.isInitialized) return
         try {
-            val arr = JSONArray()
-            for (t in list) {
-                val hdrObj = JSONObject()
-                t.headers.forEach { (k, v) -> hdrObj.put(k, v) }
-                arr.put(
-                    JSONObject()
-                        .put("id", t.id)
-                        .put("title", t.title)
-                        .put("resolutionLabel", t.resolutionLabel)
-                        .put("sourceUrl", t.sourceUrl)
-                        .put("audioUrl", t.audioUrl.orEmpty())
-                        .put("pageUrl", t.pageUrl)
-                        .put("isHls", t.isHls)
-                        .put("headers", hdrObj)
-                        .put("targetPath", t.targetPath)
-                        .put("status", t.status.name)
-                        .put("totalSegments", t.totalSegments)
-                        .put("completedSegments", t.completedSegments)
-                        .put("downloadedBytes", t.downloadedBytes)
-                        .put("totalBytes", t.totalBytes)
-                        .put("errorMessage", t.errorMessage)
-                        .put("createdAt", t.createdAt)
-                )
+            val json = serializeTasksJson(list)
+            synchronized(tasksDiskLock) {
+                writeTextAtomically(tasksFile, json)
             }
-            tasksFile.writeText(arr.toString())
         } catch (_: Exception) {
         }
+    }
+
+    internal fun serializeTasksJson(list: List<DownloadTask>): String {
+        val arr = JSONArray()
+        for (t in list) {
+            val hdrObj = JSONObject()
+            t.headers.forEach { (k, v) -> hdrObj.put(k, v) }
+            arr.put(
+                JSONObject()
+                    .put("id", t.id)
+                    .put("title", t.title)
+                    .put("resolutionLabel", t.resolutionLabel)
+                    .put("sourceUrl", t.sourceUrl)
+                    .put("audioUrl", t.audioUrl.orEmpty())
+                    .put("pageUrl", t.pageUrl)
+                    .put("isHls", t.isHls)
+                    .put("headers", hdrObj)
+                    .put("targetPath", t.targetPath)
+                    .put("status", t.status.name)
+                    .put("totalSegments", t.totalSegments)
+                    .put("completedSegments", t.completedSegments)
+                    .put("downloadedBytes", t.downloadedBytes)
+                    .put("totalBytes", t.totalBytes)
+                    .put("errorMessage", t.errorMessage)
+                    .put("createdAt", t.createdAt)
+            )
+        }
+        return arr.toString()
+    }
+
+    internal fun writeTextAtomically(targetFile: File, content: String) {
+        targetFile.parentFile?.mkdirs()
+        val tmpFile = File(targetFile.parentFile, "${targetFile.name}.tmp")
+        val bytes = content.toByteArray(Charsets.UTF_8)
+        FileOutputStream(tmpFile).use { fos ->
+            fos.write(bytes)
+            fos.flush()
+            runCatching { fos.fd.sync() }
+        }
+        if (!tmpFile.renameTo(targetFile)) {
+            targetFile.delete()
+            if (!tmpFile.renameTo(targetFile)) {
+                tmpFile.copyTo(targetFile, overwrite = true)
+                tmpFile.delete()
+            }
+        }
+    }
+
+    internal fun readTextWithAtomicFallback(targetFile: File): String? {
+        if (targetFile.exists() && targetFile.length() > 0L) {
+            runCatching { return targetFile.readText(Charsets.UTF_8) }
+        }
+        val tmpFile = File(targetFile.parentFile, "${targetFile.name}.tmp")
+        if (tmpFile.exists() && tmpFile.length() > 0L) {
+            return runCatching { tmpFile.readText(Charsets.UTF_8) }.getOrNull()
+        }
+        return null
     }
 }

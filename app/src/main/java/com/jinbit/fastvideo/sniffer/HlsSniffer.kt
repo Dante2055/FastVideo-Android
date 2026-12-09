@@ -12,6 +12,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import okhttp3.Request
 import org.json.JSONObject
@@ -86,6 +87,10 @@ class HlsSniffer(
     }
 
     fun getGroups(): List<SniffedMediaGroup> = synchronized(groups) { groups.toList() }
+
+    fun close() {
+        scope.cancel()
+    }
 
     /**
      * Resolves CNTV / v.cctv.com 32-hex video GUID directly via official getHttpVideoInfo.do API
@@ -180,11 +185,7 @@ class HlsSniffer(
             ?: "0303000a/3/default/$pid"
 
         // Standard unencrypted CNTV CDN hosts (verified clean H.264 + AAC, zero WASM scrambling)
-        val cdnBase = if (hlsUrl.startsWith("https://newcntv.qcloudcdn.com")) {
-            "https://newcntv.qcloudcdn.com/asp/hls"
-        } else {
-            "https://newcntv.qcloudcdn.com/asp/hls"
-        }
+        val cdnBase = "https://newcntv.qcloudcdn.com/asp/hls"
 
         data class CctvTier(val code: String, val label: String, val height: Int, val kbps: Long)
         val tiers = listOf(
@@ -477,23 +478,6 @@ class HlsSniffer(
         onGroupsUpdated(snapshot, latest)
     }
 
-    private data class MasterParseResult(
-        val variants: List<MediaVariant>,
-        val audioUrls: List<String>
-    )
-
-    private data class AudioRendition(
-        val groupId: String,
-        val url: String,
-        val isDefault: Boolean,
-        val bitrateHint: Long
-    )
-
-    private fun isAudioOnlyPlaylistUrl(url: String): Boolean {
-        val clean = url.substringBefore('?')
-        return AUDIO_PLAYLIST_URL_REGEX.containsMatchIn(clean)
-    }
-
     private fun isAudioOnlyMediaPlaylist(playlistUrl: String, text: String): Boolean {
         val clean = playlistUrl.substringBefore('?')
         if (clean in seenAudioPlaylistPaths || isAudioOnlyPlaylistUrl(playlistUrl)) return true
@@ -533,135 +517,6 @@ class HlsSniffer(
             if (changed) updated = target
         }
         if (updated != null) notifyChanged(updated)
-    }
-
-    private fun parseMasterPlaylist(masterUrl: String, text: String): MasterParseResult {
-        data class RawItem(
-            val baseLabel: String,
-            val height: Int,
-            val bw: Long,
-            val url: String,
-            val audioUrl: String?
-        )
-        val lines = text.lines().map { it.trim() }
-
-        // Pass 1: Collect all #EXT-X-MEDIA:TYPE=AUDIO renditions across the entire Master Playlist
-        val audioRenditions = ArrayList<AudioRendition>()
-        for (line in lines) {
-            if (!line.startsWith("#EXT-X-MEDIA:")) continue
-            val attrs = line.removePrefix("#EXT-X-MEDIA:")
-            if (!ATTR_TYPE_AUDIO_REGEX.containsMatchIn(attrs)) continue
-            val uriAttr = ATTR_URI_REGEX.find(attrs)?.groupValues?.get(1) ?: continue
-            if (uriAttr.isBlank()) continue
-            val groupId = ATTR_GROUP_ID_REGEX.find(attrs)?.groupValues?.get(1).orEmpty()
-            val isDef = ATTR_DEFAULT_YES_REGEX.containsMatchIn(attrs)
-            val resolvedAudio = resolveUrl(masterUrl, uriAttr)
-            val bwHint = DIGITS_4_7_REGEX.find(groupId)?.groupValues?.get(1)?.toLongOrNull()
-                ?: SLASH_DIGITS_4_7_REGEX.find(uriAttr)?.groupValues?.get(1)?.toLongOrNull()
-                ?: 0L
-            audioRenditions.add(AudioRendition(groupId, resolvedAudio, isDef, bwHint))
-        }
-
-        val audioByGroup: Map<String, List<AudioRendition>> = audioRenditions
-            .groupBy { it.groupId }
-            .mapValues { (_, list) ->
-                list.sortedWith(compareByDescending<AudioRendition> { it.bitrateHint }.thenByDescending { it.isDefault })
-            }
-        val bestOverallAudioUrl: String? = audioRenditions
-            .maxWithOrNull(compareBy<AudioRendition> { it.bitrateHint }.thenBy { it.isDefault })
-            ?.url
-
-        // Pass 2: Parse #EXT-X-STREAM-INF video variants and pair each with its matching audio rendition
-        val rawItems = ArrayList<RawItem>()
-        val seenUrlsLocal = HashSet<String>()
-        var i = 0
-        while (i < lines.size) {
-            val line = lines[i]
-            if (line.startsWith("#EXT-X-STREAM-INF:")) {
-                val attrs = line.removePrefix("#EXT-X-STREAM-INF:")
-                val bw = ATTR_AVG_BANDWIDTH_REGEX.find(attrs)?.groupValues?.get(1)?.toLongOrNull()
-                    ?: ATTR_BANDWIDTH_REGEX.find(attrs)?.groupValues?.get(1)?.toLongOrNull()
-                    ?: 0L
-                val resMatch = ATTR_RESOLUTION_REGEX.find(attrs)
-                val w = resMatch?.groupValues?.get(1)?.toIntOrNull() ?: 0
-                val h = resMatch?.groupValues?.get(2)?.toIntOrNull() ?: 0
-                val nameAttr = ATTR_NAME_REGEX.find(attrs)?.groupValues?.get(1)
-                val codecsAttr = ATTR_CODECS_REGEX.find(attrs)?.groupValues?.get(1).orEmpty()
-                val audioGroupAttr = ATTR_AUDIO_REGEX.find(attrs)?.groupValues?.get(1)
-
-                var nextIdx = i + 1
-                while (nextIdx < lines.size && (lines[nextIdx].isEmpty() || lines[nextIdx].startsWith("#"))) {
-                    nextIdx++
-                }
-                if (nextIdx < lines.size) {
-                    val childUrl = resolveUrl(masterUrl, lines[nextIdx])
-                    val hasVideoCodec = codecsAttr.isBlank() ||
-                        VIDEO_CODECS_REGEX.containsMatchIn(codecsAttr)
-                    val isAudioOnlyStreamInf = (w == 0 && h == 0 && !hasVideoCodec) || isAudioOnlyPlaylistUrl(childUrl)
-
-                    if (isAudioOnlyStreamInf) {
-                        audioRenditions.add(AudioRendition("", childUrl, false, bw))
-                    } else if (seenUrlsLocal.add(childUrl)) {
-                        val shortSide = if (w > 0 && h > 0) minOf(w, h) else h
-                        val inferredH = inferHeightFromUrl(childUrl)
-                        val heightVal = when {
-                            shortSide > 0 -> shortSide
-                            inferredH > 0 -> inferredH
-                            else -> 720
-                        }
-                        val baseLabel = when {
-                            !nameAttr.isNullOrBlank() && nameAttr.endsWith("p", true) -> nameAttr.uppercase()
-                            shortSide > 0 -> "${shortSide}P"
-                            inferredH > 0 -> "${inferredH}P"
-                            else -> tr("源画质", "Source")
-                        }
-                        val pairedAudio = when {
-                            !audioGroupAttr.isNullOrBlank() -> audioByGroup[audioGroupAttr]?.firstOrNull()?.url ?: bestOverallAudioUrl
-                            bestOverallAudioUrl != null && !AUDIO_CODECS_REGEX.containsMatchIn(codecsAttr) -> bestOverallAudioUrl
-                            else -> null
-                        }
-                        rawItems.add(RawItem(baseLabel, heightVal, bw, childUrl, pairedAudio))
-                    }
-                    i = nextIdx
-                }
-            }
-            i++
-        }
-
-        // Sort highest resolution & highest bitrate FIRST so we never drop the best stream!
-        val sorted = rawItems.sortedWith(compareByDescending<RawItem> { it.height }.thenByDescending { it.bw })
-        val labelCounts = sorted.groupingBy { it.baseLabel }.eachCount()
-        val labelRank = HashMap<String, Int>()
-
-        val variants = sorted.map { item ->
-            val totalSame = labelCounts[item.baseLabel] ?: 1
-            val finalLabel = if (totalSame <= 1) {
-                item.baseLabel
-            } else {
-                val rank = (labelRank[item.baseLabel] ?: 0) + 1
-                labelRank[item.baseLabel] = rank
-                when {
-                    rank == 1 -> "${item.baseLabel} ${tr("超清", "High")}"
-                    rank == 2 && totalSame >= 3 -> "${item.baseLabel} ${tr("高清", "Med")}"
-                    rank == 2 -> item.baseLabel
-                    rank == 3 && totalSame >= 4 -> "${item.baseLabel} ${tr("标清", "Std")}"
-                    else -> "${item.baseLabel} ${tr("流畅", "Low")}"
-                }
-            }
-            MediaVariant(
-                label = finalLabel,
-                height = item.height,
-                bandwidth = item.bw,
-                estimatedBytes = 0L,
-                url = item.url,
-                isHls = true,
-                audioUrl = item.audioUrl
-            )
-        }
-        return MasterParseResult(
-            variants = variants,
-            audioUrls = audioRenditions.map { it.url }.distinct()
-        )
     }
 
     private data class MediaPlaylistStats(
@@ -913,11 +768,6 @@ class HlsSniffer(
         return raw.replace(WEB_TITLE_SUFFIX_REGEX, "").trim()
     }
 
-    private fun inferHeightFromUrl(url: String): Int {
-        val m = URL_HEIGHT_REGEX.find(url)
-        return m?.groupValues?.get(1)?.toIntOrNull() ?: 0
-    }
-
     private fun guessTitleFromUrl(url: String): String {
         return try {
             val seg = Uri.parse(url).lastPathSegment?.substringBeforeLast('.') ?: "video"
@@ -958,6 +808,163 @@ class HlsSniffer(
             RegexOption.IGNORE_CASE
         )
         private val URL_HEIGHT_REGEX = Regex("(?<!\\d)(2160|1440|1080|720|540|480|360|270|240)[pP]?(?!\\d)")
+        private val CCTV_LEGACY_URL_REGEX = Regex("https?://[^/]+/asp/(?:h5e|enc|enc2)/hls/(.+)")
+
+        internal data class MasterParseResult(
+            val variants: List<MediaVariant>,
+            val audioUrls: List<String>
+        )
+
+        private data class AudioRendition(
+            val groupId: String,
+            val url: String,
+            val isDefault: Boolean,
+            val bitrateHint: Long
+        )
+
+        fun sanitizeLegacyStreamUrl(rawUrl: String): String {
+            val cctvMatch = CCTV_LEGACY_URL_REGEX.find(rawUrl)
+            if (cctvMatch != null) {
+                return "https://newcntv.qcloudcdn.com/asp/hls/${cctvMatch.groupValues[1].substringBefore('?')}"
+            }
+            return rawUrl
+        }
+
+        internal fun isAudioOnlyPlaylistUrl(url: String): Boolean {
+            val clean = url.substringBefore('?')
+            return AUDIO_PLAYLIST_URL_REGEX.containsMatchIn(clean)
+        }
+
+        internal fun inferHeightFromUrl(url: String): Int {
+            val m = URL_HEIGHT_REGEX.find(url)
+            return m?.groupValues?.get(1)?.toIntOrNull() ?: 0
+        }
+
+        internal fun parseMasterPlaylist(masterUrl: String, text: String): MasterParseResult {
+            data class RawItem(
+                val baseLabel: String,
+                val height: Int,
+                val bw: Long,
+                val url: String,
+                val audioUrl: String?
+            )
+            val lines = text.lines().map { it.trim() }
+
+            val audioRenditions = ArrayList<AudioRendition>()
+            for (line in lines) {
+                if (!line.startsWith("#EXT-X-MEDIA:")) continue
+                val attrs = line.removePrefix("#EXT-X-MEDIA:")
+                if (!ATTR_TYPE_AUDIO_REGEX.containsMatchIn(attrs)) continue
+                val uriAttr = ATTR_URI_REGEX.find(attrs)?.groupValues?.get(1) ?: continue
+                if (uriAttr.isBlank()) continue
+                val groupId = ATTR_GROUP_ID_REGEX.find(attrs)?.groupValues?.get(1).orEmpty()
+                val isDef = ATTR_DEFAULT_YES_REGEX.containsMatchIn(attrs)
+                val resolvedAudio = resolveUrl(masterUrl, uriAttr)
+                val bwHint = DIGITS_4_7_REGEX.find(groupId)?.groupValues?.get(1)?.toLongOrNull()
+                    ?: SLASH_DIGITS_4_7_REGEX.find(uriAttr)?.groupValues?.get(1)?.toLongOrNull()
+                    ?: 0L
+                audioRenditions.add(AudioRendition(groupId, resolvedAudio, isDef, bwHint))
+            }
+
+            val audioByGroup: Map<String, List<AudioRendition>> = audioRenditions
+                .groupBy { it.groupId }
+                .mapValues { (_, list) ->
+                    list.sortedWith(compareByDescending<AudioRendition> { it.bitrateHint }.thenByDescending { it.isDefault })
+                }
+            val bestOverallAudioUrl: String? = audioRenditions
+                .maxWithOrNull(compareBy<AudioRendition> { it.bitrateHint }.thenBy { it.isDefault })
+                ?.url
+
+            val rawItems = ArrayList<RawItem>()
+            val seenUrlsLocal = HashSet<String>()
+            var i = 0
+            while (i < lines.size) {
+                val line = lines[i]
+                if (line.startsWith("#EXT-X-STREAM-INF:")) {
+                    val attrs = line.removePrefix("#EXT-X-STREAM-INF:")
+                    val bw = ATTR_AVG_BANDWIDTH_REGEX.find(attrs)?.groupValues?.get(1)?.toLongOrNull()
+                        ?: ATTR_BANDWIDTH_REGEX.find(attrs)?.groupValues?.get(1)?.toLongOrNull()
+                        ?: 0L
+                    val resMatch = ATTR_RESOLUTION_REGEX.find(attrs)
+                    val w = resMatch?.groupValues?.get(1)?.toIntOrNull() ?: 0
+                    val h = resMatch?.groupValues?.get(2)?.toIntOrNull() ?: 0
+                    val nameAttr = ATTR_NAME_REGEX.find(attrs)?.groupValues?.get(1)
+                    val codecsAttr = ATTR_CODECS_REGEX.find(attrs)?.groupValues?.get(1).orEmpty()
+                    val audioGroupAttr = ATTR_AUDIO_REGEX.find(attrs)?.groupValues?.get(1)
+
+                    var nextIdx = i + 1
+                    while (nextIdx < lines.size && (lines[nextIdx].isEmpty() || lines[nextIdx].startsWith("#"))) {
+                        nextIdx++
+                    }
+                    if (nextIdx < lines.size) {
+                        val childUrl = resolveUrl(masterUrl, lines[nextIdx])
+                        val hasVideoCodec = codecsAttr.isBlank() ||
+                            VIDEO_CODECS_REGEX.containsMatchIn(codecsAttr)
+                        val isAudioOnlyStreamInf = (w == 0 && h == 0 && !hasVideoCodec) || isAudioOnlyPlaylistUrl(childUrl)
+
+                        if (isAudioOnlyStreamInf) {
+                            audioRenditions.add(AudioRendition("", childUrl, false, bw))
+                        } else if (seenUrlsLocal.add(childUrl)) {
+                            val shortSide = if (w > 0 && h > 0) minOf(w, h) else h
+                            val inferredH = inferHeightFromUrl(childUrl)
+                            val heightVal = when {
+                                shortSide > 0 -> shortSide
+                                inferredH > 0 -> inferredH
+                                else -> 720
+                            }
+                            val baseLabel = when {
+                                !nameAttr.isNullOrBlank() && nameAttr.endsWith("p", true) -> nameAttr.uppercase()
+                                shortSide > 0 -> "${shortSide}P"
+                                inferredH > 0 -> "${inferredH}P"
+                                else -> tr("源画质", "Source")
+                            }
+                            val pairedAudio = when {
+                                !audioGroupAttr.isNullOrBlank() -> audioByGroup[audioGroupAttr]?.firstOrNull()?.url ?: bestOverallAudioUrl
+                                bestOverallAudioUrl != null && !AUDIO_CODECS_REGEX.containsMatchIn(codecsAttr) -> bestOverallAudioUrl
+                                else -> null
+                            }
+                            rawItems.add(RawItem(baseLabel, heightVal, bw, childUrl, pairedAudio))
+                        }
+                        i = nextIdx
+                    }
+                }
+                i++
+            }
+
+            val sorted = rawItems.sortedWith(compareByDescending<RawItem> { it.height }.thenByDescending { it.bw })
+            val labelCounts = sorted.groupingBy { it.baseLabel }.eachCount()
+            val labelRank = HashMap<String, Int>()
+
+            val variants = sorted.map { item ->
+                val totalSame = labelCounts[item.baseLabel] ?: 1
+                val finalLabel = if (totalSame <= 1) {
+                    item.baseLabel
+                } else {
+                    val rank = (labelRank[item.baseLabel] ?: 0) + 1
+                    labelRank[item.baseLabel] = rank
+                    when {
+                        rank == 1 -> "${item.baseLabel} ${tr("超清", "High")}"
+                        rank == 2 && totalSame >= 3 -> "${item.baseLabel} ${tr("高清", "Med")}"
+                        rank == 2 -> item.baseLabel
+                        rank == 3 && totalSame >= 4 -> "${item.baseLabel} ${tr("标清", "Std")}"
+                        else -> "${item.baseLabel} ${tr("流畅", "Low")}"
+                    }
+                }
+                MediaVariant(
+                    label = finalLabel,
+                    height = item.height,
+                    bandwidth = item.bw,
+                    estimatedBytes = 0L,
+                    url = item.url,
+                    isHls = true,
+                    audioUrl = item.audioUrl
+                )
+            }
+            return MasterParseResult(
+                variants = variants,
+                audioUrls = audioRenditions.map { it.url }.distinct()
+            )
+        }
 
         fun resolveUrl(baseUrl: String, ref: String): String {
             val trimmed = ref.trim()

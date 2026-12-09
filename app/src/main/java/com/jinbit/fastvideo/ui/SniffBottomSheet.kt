@@ -43,6 +43,7 @@ import com.jinbit.fastvideo.net.HttpClients
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okhttp3.Request
@@ -67,6 +68,7 @@ class SniffBottomSheet(
         val groups = groupsProvider()
         if (groups.isEmpty()) {
             Toast.makeText(context, tr("当前页面暂未嗅探到视频，请先点击网页播放按钮触发加载", "No video detected yet · Tap play on the webpage first"), Toast.LENGTH_SHORT).show()
+            uiScope.cancel()
             onDismissed(this)
             return
         }
@@ -94,6 +96,7 @@ class SniffBottomSheet(
         renderInto(container)
         sheetDialog.setContentView(container)
         sheetDialog.setOnDismissListener {
+            uiScope.cancel()
             rootContainer = null
             onDismissed(this)
         }

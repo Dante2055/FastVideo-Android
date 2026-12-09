@@ -142,6 +142,7 @@ object AdBlocker {
         "ad-provider",
         "tsyndicate",
         "doppiocdn",
+        "doppio",
         "bcrncdn",
         "saawsedge",
         "edge-hls",
@@ -159,6 +160,32 @@ object AdBlocker {
         "utm_campaign=cams",
         "?iframeid="
     )
+
+    private val JS_REGEX_META = Regex("""[\\/.+*?^$\(\)\[\]\{\}|]""")
+
+    private fun escapeForJsRegexLiteral(token: String): String =
+        JS_REGEX_META.replace(token) { "\\${it.value}" }
+
+    /**
+     * Single-source-of-truth JS regex pattern dynamically compiled from [BLOCKED_HOST_TOKENS],
+     * [BLOCKED_SUFFIXES], and [BLOCKED_URL_KEYWORDS] so injected WebView hooks never drift out of sync.
+     */
+    val jsAdRegexPattern: String by lazy {
+        val parts = LinkedHashSet<String>()
+        for (hostToken in BLOCKED_HOST_TOKENS) {
+            val stem = hostToken.removeSuffix(".")
+            // Short tokens keep trailing dot to prevent accidental class/id collisions
+            val pat = if (stem.length >= 6) stem else hostToken
+            parts.add(escapeForJsRegexLiteral(pat))
+        }
+        for (suffix in BLOCKED_SUFFIXES) {
+            parts.add(escapeForJsRegexLiteral(suffix))
+        }
+        for (kw in BLOCKED_URL_KEYWORDS) {
+            parts.add(escapeForJsRegexLiteral(kw))
+        }
+        parts.joinToString("|")
+    }
 
     private fun matchesDomainSuffix(host: String, suffixes: Set<String>): Boolean {
         if (host in suffixes) return true
