@@ -239,10 +239,26 @@ object DownloadRepository {
         prefs.edit().putInt("player_loop_mode", modeOrdinal.coerceIn(0, 2)).apply()
     }
 
+    fun getVideoLibrarySortField(): Int = prefs.getInt("video_lib_sort_field", 0).coerceIn(0, 2)
+
+    fun isVideoLibrarySortAscending(): Boolean = prefs.getBoolean("video_lib_sort_asc", false)
+
+    fun setVideoLibrarySort(fieldOrdinal: Int, ascending: Boolean) {
+        prefs.edit()
+            .putInt("video_lib_sort_field", fieldOrdinal.coerceIn(0, 2))
+            .putBoolean("video_lib_sort_asc", ascending)
+            .apply()
+    }
+
     fun getPlayerPlaylistSort(): Int = prefs.getInt("player_playlist_sort", 0).coerceIn(0, 2)
 
-    fun setPlayerPlaylistSort(modeOrdinal: Int) {
-        prefs.edit().putInt("player_playlist_sort", modeOrdinal.coerceIn(0, 2)).apply()
+    fun isPlayerPlaylistSortAscending(): Boolean = prefs.getBoolean("player_playlist_sort_asc", false)
+
+    fun setPlayerPlaylistSort(modeOrdinal: Int, ascending: Boolean = false) {
+        prefs.edit()
+            .putInt("player_playlist_sort", modeOrdinal.coerceIn(0, 2))
+            .putBoolean("player_playlist_sort_asc", ascending)
+            .apply()
     }
 
     private fun metaKey(path: String, sizeBytes: Long): String = "$path|$sizeBytes"
@@ -251,26 +267,74 @@ object DownloadRepository {
         try {
             for ((k, rawVal) in metaPrefs.all) {
                 val s = rawVal as? String ?: continue
-                val sep = s.indexOf('|')
-                if (sep <= 0) continue
-                val dur = s.substring(0, sep).toLongOrNull() ?: continue
-                val res = s.substring(sep + 1)
-                videoMetaMemCache[k] = CachedVideoMeta(dur, res)
+                val sep1 = s.indexOf('|')
+                if (sep1 <= 0) continue
+                val dur = s.substring(0, sep1).toLongOrNull() ?: continue
+                val sep2 = s.indexOf('|', sep1 + 1)
+                val res: String
+                val isLand: Boolean?
+                if (sep2 < 0) {
+                    res = s.substring(sep1 + 1)
+                    isLand = null
+                } else {
+                    res = s.substring(sep1 + 1, sep2)
+                    isLand = when (s.substring(sep2 + 1)) {
+                        "L" -> true
+                        "P" -> false
+                        else -> null
+                    }
+                }
+                videoMetaMemCache[k] = CachedVideoMeta(dur, res, isLand)
             }
         } catch (_: Exception) {
         }
+    }
+
+    private fun serializeVideoMeta(meta: CachedVideoMeta): String {
+        val orientTag = when (meta.isLandscape) {
+            true -> "|L"
+            false -> "|P"
+            null -> ""
+        }
+        return "${meta.durationMs}|${meta.resolution}$orientTag"
     }
 
     fun getCachedVideoMeta(path: String, sizeBytes: Long): CachedVideoMeta? {
         return videoMetaMemCache[metaKey(path, sizeBytes)]
     }
 
-    fun putCachedVideoMeta(path: String, sizeBytes: Long, durationMs: Long, resolution: String) {
+    fun getCachedVideoOrientation(path: String, sizeBytes: Long): Boolean? {
+        return videoMetaMemCache[metaKey(path, sizeBytes)]?.isLandscape
+    }
+
+    fun putCachedVideoMeta(
+        path: String,
+        sizeBytes: Long,
+        durationMs: Long,
+        resolution: String,
+        isLandscape: Boolean? = null
+    ) {
         val k = metaKey(path, sizeBytes)
-        val meta = CachedVideoMeta(durationMs, resolution)
+        val effectiveIsLand = isLandscape ?: videoMetaMemCache[k]?.isLandscape
+        val meta = CachedVideoMeta(durationMs, resolution, effectiveIsLand)
         val prev = videoMetaMemCache.put(k, meta)
         if (prev != meta && ::metaPrefs.isInitialized) {
-            metaPrefs.edit().putString(k, "$durationMs|$resolution").apply()
+            metaPrefs.edit().putString(k, serializeVideoMeta(meta)).apply()
+        }
+    }
+
+    fun putCachedVideoOrientation(path: String, sizeBytes: Long, isLandscape: Boolean) {
+        val k = metaKey(path, sizeBytes)
+        val existing = videoMetaMemCache[k]
+        if (existing?.isLandscape == isLandscape) return
+        val meta = CachedVideoMeta(
+            durationMs = existing?.durationMs ?: 0L,
+            resolution = existing?.resolution.orEmpty(),
+            isLandscape = isLandscape
+        )
+        videoMetaMemCache[k] = meta
+        if (::metaPrefs.isInitialized) {
+            metaPrefs.edit().putString(k, serializeVideoMeta(meta)).apply()
         }
     }
 

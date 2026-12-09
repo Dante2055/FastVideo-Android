@@ -36,23 +36,28 @@ import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
+import androidx.recyclerview.widget.DiffUtil
 import androidx.recyclerview.widget.GridLayoutManager
 import androidx.recyclerview.widget.RecyclerView
+import androidx.recyclerview.widget.SimpleItemAnimator
 import com.jinbit.fastvideo.download.DownloadRepository
 import com.jinbit.fastvideo.model.LocalVideoItem
 import com.jinbit.fastvideo.model.LocalVideoScanner
 import com.jinbit.fastvideo.model.StoragePaths
 import com.jinbit.fastvideo.model.StorageVolumeRoot
 import com.jinbit.fastvideo.model.VideoFolderBucket
+import com.jinbit.fastvideo.model.VideoLibraryStore
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileOutputStream
+import java.util.Locale
 
 class VideosViewController(
     private val context: Context,
@@ -62,9 +67,21 @@ class VideosViewController(
         private const val MODE_DOWNLOADED = "downloaded"
         private const val MODE_ALL_ENABLED = "all_enabled"
         private const val MODE_SINGLE_FOLDER = "single_folder"
+        private const val PAYLOAD_META_ONLY = "meta_only"
     }
 
     private enum class SortMode { NEWEST, LARGEST, NAME }
+
+    private data class VideoRowSnapshot(
+        val item: LocalVideoItem,
+        val path: String,
+        val sizeBytes: Long,
+        val lastModified: Long,
+        val resumeSec: Long,
+        val durationSec: Long,
+        val resolution: String,
+        val folderLabel: String
+    )
 
     val rootView: LinearLayout = LinearLayout(context).apply {
         orientation = LinearLayout.VERTICAL
@@ -82,13 +99,15 @@ class VideosViewController(
     private val btnPermGrant: TextView
     private val emptyView: TextView
     private val permBanner: LinearLayout
+    private val rv: RecyclerView
     private val gridManager: GridLayoutManager
     private val adapter = VideoAdapter()
 
     private var currentMode: String = DownloadRepository.getVideoLibraryMode()
     private var selectedFolderCanon: String = DownloadRepository.getSelectedVideoFolder()
     private var hiddenFolders: Set<String> = DownloadRepository.getHiddenVideoFolders()
-    private var sortMode: SortMode = SortMode.NEWEST
+    private var sortMode: SortMode = SortMode.entries[DownloadRepository.getVideoLibrarySortField()]
+    private var sortAscending: Boolean = DownloadRepository.isVideoLibrarySortAscending()
     private var filterQuery: String = ""
 
     private var downloadedVideos: List<LocalVideoItem> = emptyList()
@@ -96,12 +115,24 @@ class VideosViewController(
     private var folderBuckets: List<VideoFolderBucket> = emptyList()
     private var storageRoots: List<StorageVolumeRoot> = emptyList()
     private var hasScannedAllOnce: Boolean = false
-    private var reloadJob: Job? = null
+    private var hasRenderedOnce: Boolean = false
+    private var activeSnapshot: VideoLibraryStore.PersistedLibrarySnapshot? = null
+    private var lastIncrementalCheckAtMs: Long = 0L
+    private var lastExistenceVerifyAtMs: Long = 0L
+    private var cachedFreeBytes: Long = -1L
+    private var cachedFreeBytesAtMs: Long = 0L
 
-    private val memCache = object : LruCache<String, Bitmap>(28 * 1024) {
-        override fun sizeOf(key: String, value: Bitmap): Int = value.byteCount / 1024
+    private var reloadJob: Job? = null
+    private var renderJob: Job? = null
+    private var prewarmedPool: Boolean = false
+
+    private val thumbDir: File by lazy {
+        File(context.cacheDir, "video_thumbs").apply { mkdirs() }
     }
-    private val durationCache = HashMap<String, Long>()
+
+    private val memCache = VideoLibraryStore.sharedThumbCache
+    private val durationCache = VideoLibraryStore.sharedDurationCache
+    private val probedZeroDurPaths = HashSet<String>()
     private val metaDecodeSemaphore = Semaphore(3)
 
     init {
@@ -113,7 +144,6 @@ class VideosViewController(
             isFocusableInTouchMode = true
         }
 
-        // Row 1: Title + Summary + Sort + Refresh
         val titleRow = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -138,22 +168,17 @@ class VideosViewController(
         titleCol.addView(tvSummary)
 
         btnSort = chipBtn(sortChipText()) {
-            val labels = listOf(
-                tr("按最新时间排序", "Sort by newest"),
-                tr("按文件大小排序", "Sort by size"),
-                tr("按名称排序", "Sort by name")
-            )
-            BrowserSheets.showSingleChoicePopover(
+            BrowserSheets.showVideoSortPopover(
                 context = context,
                 anchorView = btnSort,
-                title = tr("排序方式", "Sort By"),
-                options = labels,
-                selectedIndex = sortMode.ordinal,
-                widthDp = 264
-            ) { which ->
-                sortMode = SortMode.entries[which]
+                selectedField = sortMode.ordinal,
+                isAscending = sortAscending
+            ) { fieldIdx, asc ->
+                sortMode = SortMode.entries[fieldIdx]
+                sortAscending = asc
+                DownloadRepository.setVideoLibrarySort(fieldIdx, asc)
                 btnSort.text = sortChipText()
-                applyFilterAndSort()
+                scheduleFilterAndSort(scrollToTop = true)
             }
         }
         btnRefresh = chipBtn(tr("↻ 刷新", "↻ Refresh")) { reloadVideos(forceFullRescan = true) }
@@ -168,7 +193,6 @@ class VideosViewController(
         titleRow.addView(btnRefresh, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { leftMargin = dp(8) })
         header.addView(titleRow)
 
-        // Row 2: Search Input + Right-side Folder Scope & Filter Button (no middle capsule row!)
         val searchRow = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -192,7 +216,7 @@ class VideosViewController(
                 override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
                 override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
                     filterQuery = s?.toString()?.trim().orEmpty()
-                    applyFilterAndSort()
+                    scheduleFilterAndSort()
                 }
                 override fun afterTextChanged(s: Editable?) {}
             })
@@ -221,7 +245,6 @@ class VideosViewController(
 
         rootView.addView(header, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
 
-        // Optional All-Files-Access Permission Banner (shown only if full storage permission is missing in all-videos mode)
         permBanner = LinearLayout(context).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -258,12 +281,16 @@ class VideosViewController(
             topMargin = dp(8)
         })
 
-        // Main RecyclerView (Adaptive 1-column on phones, 2-column grid on tablets >= 600dp)
         val bodyFrame = FrameLayout(context)
         gridManager = GridLayoutManager(context, computeSpanCount())
-        val rv = RecyclerView(context).apply {
+        rv = RecyclerView(context).apply {
             layoutManager = gridManager
             adapter = this@VideosViewController.adapter
+            setHasFixedSize(true)
+            setItemViewCacheSize(10)
+            recycledViewPool.setMaxRecycledViews(0, 16)
+            (itemAnimator as? SimpleItemAnimator)?.supportsChangeAnimations = false
+            itemAnimator = null
             setPadding(dp(8), dp(8), dp(8), dp(16))
             clipToPadding = false
             addItemDecoration(object : RecyclerView.ItemDecoration() {
@@ -289,7 +316,7 @@ class VideosViewController(
                 val desiredSpans = if (wDp >= 600f) 2 else 1
                 if (gridManager.spanCount != desiredSpans) {
                     gridManager.spanCount = desiredSpans
-                    adapter.notifyDataSetChanged()
+                    adapter.notifyItemRangeChanged(0, adapter.itemCount, PAYLOAD_META_ONLY)
                 }
             }
         }
@@ -307,13 +334,160 @@ class VideosViewController(
         rootView.addView(bodyFrame, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
     }
 
+    /**
+     * Quietly pre-inflates ViewHolders, scans videos on IO, and warms disk-cached thumbnails
+     * shortly after app launch so the very first tap on 'Library' renders in <1ms.
+     */
+    fun prewarmInBackground() {
+        if (!prewarmedPool) {
+            prewarmedPool = true
+            scope.launch {
+                val targetHolders = if (computeSpanCount() >= 2) 10 else 8
+                repeat(targetHolders) {
+                    val vh = adapter.createViewHolder(rv, 0)
+                    rv.recycledViewPool.putRecycledView(vh)
+                    delay(12L)
+                }
+            }
+        }
+        if (!hasRenderedOnce && reloadJob == null) {
+            reloadVideos(forceFullRescan = false, prewarmThumbnails = true)
+        }
+    }
+
+    /**
+     * Invoked when the user switches to the Video Library tab.
+     * Avoids all main-thread IO and skips full rescans unless the storage signature actually changed.
+     */
+    fun onTabSelected() {
+        val latestHidden = DownloadRepository.getHiddenVideoFolders()
+        val hiddenChanged = (latestHidden != hiddenFolders)
+        hiddenFolders = latestHidden
+
+        if (!hasRenderedOnce) {
+            if (reloadJob?.isActive != true) {
+                reloadVideos(forceFullRescan = false, prewarmThumbnails = false)
+            }
+            return
+        }
+
+        if (hiddenChanged) {
+            scheduleFilterAndSort()
+        } else {
+            adapter.refreshResumePositionsIfChanged()
+        }
+
+        scheduleIncrementalReconcile(forceExistenceVerify = false, bypassThrottle = false)
+    }
+
+    /**
+     * Invoked when MainActivity resumes while already on the Video Library tab (e.g. returning from PlayerActivity or system Gallery).
+     */
+    fun onHostResume() {
+        if (!hasRenderedOnce) {
+            if (reloadJob?.isActive != true) {
+                reloadVideos(forceFullRescan = false)
+            }
+            return
+        }
+        adapter.refreshResumePositionsIfChanged()
+        scheduleIncrementalReconcile(forceExistenceVerify = true, bypassThrottle = false)
+    }
+
+    private fun scheduleIncrementalReconcile(
+        forceExistenceVerify: Boolean,
+        bypassThrottle: Boolean
+    ) {
+        if (reloadJob?.isActive == true) return
+        val now = System.currentTimeMillis()
+        if (!bypassThrottle && now - lastIncrementalCheckAtMs < 1_500L) return
+        val snap = activeSnapshot
+        val includeHidden = DownloadRepository.isScanHiddenDirsEnabled()
+        if (snap == null || snap.includeHiddenAndNomedia != includeHidden) {
+            reloadVideos(forceFullRescan = true, prewarmThumbnails = false)
+            return
+        }
+        val shouldVerifyExists = forceExistenceVerify || (now - lastExistenceVerifyAtMs >= 10_000L)
+        reloadJob = scope.launch {
+            lastIncrementalCheckAtMs = System.currentTimeMillis()
+            val outcome = withContext(Dispatchers.IO) {
+                val sync = LocalVideoScanner.syncSnapshotIncrementally(
+                    context = context,
+                    snapshot = snap,
+                    includeHiddenAndNomedia = includeHidden,
+                    verifyFileExistence = shouldVerifyExists,
+                    durationFallback = durationCache
+                ) ?: return@withContext null
+
+                if (!sync.changed) {
+                    return@withContext IncrementalUiUpdate(changed = false, roots = sync.roots, dl = emptyList(), all = emptyList(), buckets = emptyList(), newSnap = snap)
+                }
+
+                VideoLibraryStore.save(
+                    context = context,
+                    includeHiddenAndNomedia = includeHidden,
+                    maxMediaStoreDateAddedSec = sync.maxMediaStoreDateAddedSec,
+                    roots = sync.roots,
+                    videos = sync.allVideos
+                )
+                val updatedSnap = VideoLibraryStore.load(context) ?: VideoLibraryStore.PersistedLibrarySnapshot(
+                    includeHiddenAndNomedia = includeHidden,
+                    savedAtMs = System.currentTimeMillis(),
+                    maxMediaStoreDateAddedSec = sync.maxMediaStoreDateAddedSec,
+                    knownDirMtimes = snap.knownDirMtimes,
+                    knownRootPaths = sync.roots.mapTo(HashSet()) { it.canonicalRoot },
+                    videos = sync.allVideos
+                )
+                val dl = LocalVideoScanner.scanDownloadedVideos(durationCache)
+                val bkts = LocalVideoScanner.groupVideosByFolder(sync.allVideos, sync.roots)
+                IncrementalUiUpdate(
+                    changed = true,
+                    roots = sync.roots,
+                    dl = dl,
+                    all = sync.allVideos,
+                    buckets = bkts,
+                    newSnap = updatedSnap
+                )
+            }
+
+            if (shouldVerifyExists) {
+                lastExistenceVerifyAtMs = System.currentTimeMillis()
+            }
+
+            if (outcome == null) {
+                reloadJob = null
+                reloadVideos(forceFullRescan = true)
+                return@launch
+            }
+            if (outcome.changed) {
+                storageRoots = outcome.roots
+                downloadedVideos = outcome.dl
+                allDeviceVideos = outcome.all
+                folderBuckets = outcome.buckets
+                activeSnapshot = outcome.newSnap
+                hasScannedAllOnce = true
+                invalidateFreeSpaceCache()
+                scheduleFilterAndSort()
+            }
+        }
+    }
+
+    private data class IncrementalUiUpdate(
+        val changed: Boolean,
+        val roots: List<StorageVolumeRoot>,
+        val dl: List<LocalVideoItem>,
+        val all: List<LocalVideoItem>,
+        val buckets: List<VideoFolderBucket>,
+        val newSnap: VideoLibraryStore.PersistedLibrarySnapshot
+    )
+
     fun handleBackPressed(): Boolean {
         if (currentMode == MODE_SINGLE_FOLDER) {
             currentMode = MODE_ALL_ENABLED
             selectedFolderCanon = ""
             DownloadRepository.setVideoLibraryMode(currentMode, "")
             syncScopeFilterButtonUi()
-            applyFilterAndSort()
+            scheduleFilterAndSort()
             return true
         }
         return false
@@ -324,9 +498,9 @@ class VideosViewController(
     }
 
     private fun sortChipText(): String = when (sortMode) {
-        SortMode.NEWEST -> tr("最新 ▾", "Newest ▾")
-        SortMode.LARGEST -> tr("大小 ▾", "Size ▾")
-        SortMode.NAME -> tr("名称 ▾", "Name ▾")
+        SortMode.NEWEST -> if (sortAscending) tr("日期 ↑", "Date ↑") else tr("日期 ↓", "Date ↓")
+        SortMode.LARGEST -> if (sortAscending) tr("大小 ↑", "Size ↑") else tr("大小 ↓", "Size ↓")
+        SortMode.NAME -> if (sortAscending) tr("名称 ↑", "Name ↑") else tr("名称 ↓", "Name ↓")
     }
 
     fun refreshLanguageTexts() {
@@ -336,7 +510,7 @@ class VideosViewController(
         btnScopeFilter.contentDescription = tr("切换视频目录范围", "Switch video folder scope")
         tvPermMsg.text = tr("未开启所有文件访问权限，部分目录及外接 U 盘视频可能无法显示", "All-files access not granted; some folders or USB drives may be hidden")
         btnPermGrant.text = tr("去开启", "Grant")
-        applyFilterAndSort()
+        scheduleFilterAndSort(forceMetaRefresh = true)
     }
 
     private fun resolveHeaderTitle(): String {
@@ -367,18 +541,19 @@ class VideosViewController(
     private fun openScopePopover() {
         if (!hasScannedAllOnce) {
             scope.launch {
-                val (roots, full) = withContext(Dispatchers.IO) {
+                val (roots, full, buckets) = withContext(Dispatchers.IO) {
                     val rts = LocalVideoScanner.discoverStorageRoots(context)
                     val list = LocalVideoScanner.scanAllDeviceVideos(
                         context = context,
                         includeHiddenAndNomedia = DownloadRepository.isScanHiddenDirsEnabled(),
                         durationFallback = durationCache
                     )
-                    rts to list
+                    val bkts = LocalVideoScanner.groupVideosByFolder(list, rts)
+                    Triple(rts, list, bkts)
                 }
                 storageRoots = roots
                 allDeviceVideos = full
-                folderBuckets = LocalVideoScanner.groupVideosByFolder(full, roots)
+                folderBuckets = buckets
                 hasScannedAllOnce = true
                 showScopePopoverInternal()
             }
@@ -400,21 +575,21 @@ class VideosViewController(
                 selectedFolderCanon = ""
                 DownloadRepository.setVideoLibraryMode(currentMode, "")
                 syncScopeFilterButtonUi()
-                applyFilterAndSort()
+                scheduleFilterAndSort()
             },
             onSelectAllEnabled = {
                 currentMode = MODE_ALL_ENABLED
                 selectedFolderCanon = ""
                 DownloadRepository.setVideoLibraryMode(currentMode, "")
                 syncScopeFilterButtonUi()
-                applyFilterAndSort()
+                scheduleFilterAndSort()
             },
             onSelectSingleFolder = { bucket ->
                 currentMode = MODE_SINGLE_FOLDER
                 selectedFolderCanon = bucket.canonicalPath
                 DownloadRepository.setVideoLibraryMode(currentMode, selectedFolderCanon)
                 syncScopeFilterButtonUi()
-                applyFilterAndSort()
+                scheduleFilterAndSort()
             },
             onSaveHiddenFolders = { updatedHidden ->
                 hiddenFolders = updatedHidden
@@ -427,7 +602,7 @@ class VideosViewController(
                     DownloadRepository.setVideoLibraryMode(currentMode, "")
                 }
                 syncScopeFilterButtonUi()
-                applyFilterAndSort()
+                scheduleFilterAndSort()
             }
         )
     }
@@ -449,163 +624,400 @@ class VideosViewController(
         }
     }
 
-    fun reloadVideos(forceFullRescan: Boolean = false) {
+    private fun invalidateFreeSpaceCache() {
+        cachedFreeBytesAtMs = 0L
+    }
+
+    fun reloadVideos(forceFullRescan: Boolean = false, prewarmThumbnails: Boolean = false) {
         reloadJob?.cancel()
         hiddenFolders = DownloadRepository.getHiddenVideoFolders()
         tvHeaderTitle.text = resolveHeaderTitle()
+        invalidateFreeSpaceCache()
+
         reloadJob = scope.launch {
-            if (downloadedVideos.isEmpty() && allDeviceVideos.isEmpty()) {
-                tvSummary.text = tr("正在扫描视频...", "Scanning videos...")
-            }
+            val includeHidden = DownloadRepository.isScanHiddenDirsEnabled()
 
-            // Stage 1: Instant scan of FastVideo's own download folder (<3ms) so default view paints immediately
-            if (currentMode == MODE_DOWNLOADED) {
-                val dl = withContext(Dispatchers.IO) {
-                    LocalVideoScanner.scanDownloadedVideos(durationCache)
-                }
-                downloadedVideos = dl
-                applyFilterAndSort()
-
-                // Stage 2: Pre-warm full device folder list once quietly on IO (avoid re-walking 256GB on every onResume!)
-                if (!hasScannedAllOnce || forceFullRescan) {
-                    val (roots, full) = withContext(Dispatchers.IO) {
+            // Fast path: load persisted binary index from disk in ~1-2ms without walking device storage!
+            if (!forceFullRescan) {
+                val cachedBundle = withContext(Dispatchers.IO) {
+                    val snap = VideoLibraryStore.load(context)
+                    if (snap != null && snap.includeHiddenAndNomedia == includeHidden) {
                         val rts = LocalVideoScanner.discoverStorageRoots(context)
-                        val list = LocalVideoScanner.scanAllDeviceVideos(
-                            context = context,
-                            includeHiddenAndNomedia = DownloadRepository.isScanHiddenDirsEnabled(),
-                            durationFallback = durationCache
-                        )
-                        rts to list
-                    }
-                    storageRoots = roots
-                    allDeviceVideos = full
-                    folderBuckets = LocalVideoScanner.groupVideosByFolder(full, roots)
+                        val dl = LocalVideoScanner.scanDownloadedVideos(durationCache)
+                        val bkts = LocalVideoScanner.groupVideosByFolder(snap.videos, rts)
+                        if (prewarmThumbnails) {
+                            val topItems = if (currentMode == MODE_DOWNLOADED) {
+                                dl.sortedByDescending { it.lastModified }.take(12)
+                            } else {
+                                snap.videos.sortedByDescending { it.lastModified }.take(12)
+                            }
+                            warmDiskCachedThumbs(topItems)
+                        }
+                        PersistedBootstrap(snap, rts, dl, bkts)
+                    } else null
+                }
+
+                if (cachedBundle != null) {
+                    activeSnapshot = cachedBundle.snap
+                    storageRoots = cachedBundle.roots
+                    downloadedVideos = cachedBundle.dl
+                    allDeviceVideos = cachedBundle.snap.videos
+                    folderBuckets = cachedBundle.buckets
                     hasScannedAllOnce = true
+                    scheduleFilterAndSort()
+                    // Quietly reconcile any external additions/deletions in ~5-10ms on IO, then stop
+                    reloadJob = null
+                    scheduleIncrementalReconcile(forceExistenceVerify = true, bypassThrottle = true)
+                    return@launch
                 }
-            } else {
-                val (dl, roots, full) = withContext(Dispatchers.IO) {
-                    val d = LocalVideoScanner.scanDownloadedVideos(durationCache)
-                    val rts = LocalVideoScanner.discoverStorageRoots(context)
-                    val list = LocalVideoScanner.scanAllDeviceVideos(
-                        context = context,
-                        includeHiddenAndNomedia = DownloadRepository.isScanHiddenDirsEnabled(),
-                        durationFallback = durationCache
-                    )
-                    Triple(d, rts, list)
+            }
+
+            // Full scan path: runs ONLY on first-ever bootstrap (before snapshot file exists) or manual '↻ 刷新' tap
+            if (forceFullRescan && hasRenderedOnce) {
+                tvSummary.text = tr("正在刷新全盘视频...", "Refreshing device videos...")
+            } else if (!hasRenderedOnce && downloadedVideos.isEmpty() && allDeviceVideos.isEmpty()) {
+                tvSummary.text = tr("正在建立视频索引...", "Building video index...")
+            }
+
+            performFullIoScanAndPersist(
+                includeHidden = includeHidden,
+                prewarmThumbnails = prewarmThumbnails
+            )
+        }
+    }
+
+    private data class PersistedBootstrap(
+        val snap: VideoLibraryStore.PersistedLibrarySnapshot,
+        val roots: List<StorageVolumeRoot>,
+        val dl: List<LocalVideoItem>,
+        val buckets: List<VideoFolderBucket>
+    )
+
+    private suspend fun performFullIoScanAndPersist(
+        includeHidden: Boolean,
+        prewarmThumbnails: Boolean = false
+    ) {
+        if (currentMode == MODE_DOWNLOADED && !hasRenderedOnce) {
+            val dlFast = withContext(Dispatchers.IO) {
+                val d = LocalVideoScanner.scanDownloadedVideos(durationCache)
+                if (prewarmThumbnails) warmDiskCachedThumbs(d.take(12))
+                d
+            }
+            downloadedVideos = dlFast
+            scheduleFilterAndSort()
+        }
+
+        val (dl, roots, full, buckets, savedSnap) = withContext(Dispatchers.IO) {
+            val d = LocalVideoScanner.scanDownloadedVideos(durationCache)
+            val rts = LocalVideoScanner.discoverStorageRoots(context)
+            val list = LocalVideoScanner.scanAllDeviceVideos(
+                context = context,
+                includeHiddenAndNomedia = includeHidden,
+                durationFallback = durationCache
+            )
+            val maxAdded = VideoLibraryStore.queryCurrentMaxMediaStoreDateAdded(context)
+            VideoLibraryStore.save(
+                context = context,
+                includeHiddenAndNomedia = includeHidden,
+                maxMediaStoreDateAddedSec = maxAdded,
+                roots = rts,
+                videos = list
+            )
+            val snap = VideoLibraryStore.load(context)
+            val bkts = LocalVideoScanner.groupVideosByFolder(list, rts)
+            if (prewarmThumbnails) {
+                warmDiskCachedThumbs(list.sortedByDescending { it.lastModified }.take(12))
+            }
+            Quint(d, rts, list, bkts, snap)
+        }
+        downloadedVideos = dl
+        storageRoots = roots
+        allDeviceVideos = full
+        folderBuckets = buckets
+        activeSnapshot = savedSnap
+        hasScannedAllOnce = true
+        lastIncrementalCheckAtMs = System.currentTimeMillis()
+        lastExistenceVerifyAtMs = System.currentTimeMillis()
+        scheduleFilterAndSort()
+    }
+
+    private data class Quint<A, B, C, D, E>(val a: A, val b: B, val c: C, val d: D, val e: E)
+
+    private fun warmDiskCachedThumbs(candidates: List<LocalVideoItem>) {
+        for (item in candidates) {
+            val path = item.file.absolutePath
+            if (memCache.get(path) != null) continue
+            val cacheFile = File(thumbDir, "th_${path.hashCode()}_${item.sizeBytes}.jpg")
+            if (cacheFile.exists()) {
+                val bmp = BitmapFactory.decodeFile(cacheFile.absolutePath)
+                if (bmp != null) {
+                    bmp.prepareToDraw()
+                    memCache.put(path, bmp)
                 }
-                downloadedVideos = dl
-                storageRoots = roots
-                allDeviceVideos = full
-                folderBuckets = LocalVideoScanner.groupVideosByFolder(full, roots)
-                hasScannedAllOnce = true
-                applyFilterAndSort()
             }
         }
     }
 
-    private fun applyFilterAndSort() {
-        val hasFullPerm = LocalVideoScanner.hasAllFilesAccess(context)
-        permBanner.visibility = if (currentMode != MODE_DOWNLOADED && !hasFullPerm) {
-            View.VISIBLE
-        } else {
-            View.GONE
-        }
+    private data class ComputedUiModel(
+        val resolvedMode: String,
+        val resolvedFolderCanon: String,
+        val headerTitle: String,
+        val summaryText: String,
+        val emptyText: String,
+        val showPermBanner: Boolean,
+        val showFolderTag: Boolean,
+        val rows: List<VideoRowSnapshot>,
+        val diffResult: DiffUtil.DiffResult?
+    )
 
-        val statPath = if (currentMode == MODE_SINGLE_FOLDER && selectedFolderCanon.isNotBlank() && File(selectedFolderCanon).exists()) {
-            selectedFolderCanon
-        } else {
-            Environment.getExternalStorageDirectory().path
-        }
-        val freeBytes = try {
-            StatFs(statPath).availableBytes
-        } catch (_: Exception) {
-            0L
-        }
-        val q = filterQuery.lowercase()
+    private fun scheduleFilterAndSort(
+        forceMetaRefresh: Boolean = false,
+        scrollToTop: Boolean = false
+    ) {
+        renderJob?.cancel()
+        val modeSnap = currentMode
+        val folderSnap = selectedFolderCanon
+        val hiddenSnap = hiddenFolders
+        val sortSnap = sortMode
+        val ascSnap = sortAscending
+        val querySnap = filterQuery
+        val dlSnap = downloadedVideos
+        val bucketsSnap = folderBuckets
+        val prevRows = adapter.currentRowsSnapshot()
+        val prevShowFolder = adapter.currentShowFolderTag()
 
-        when (currentMode) {
-            MODE_DOWNLOADED -> {
-                tvHeaderTitle.text = tr("FastVideo 下载", "FastVideo Downloads")
-                val list = sortVideos(
-                    if (q.isEmpty()) downloadedVideos
-                    else downloadedVideos.filter { it.name.lowercase().contains(q) }
-                )
-                adapter.submit(list, showFolderTag = false)
-                emptyView.text = if (q.isNotEmpty()) {
-                    tr("未找到匹配「$filterQuery」的视频", "No videos matching \"$filterQuery\"")
-                } else {
-                    tr("FastVideo 下载目录暂无视频\n点击搜索框右侧目录图标可切换查看全机与外接 U 盘视频", "No downloaded videos yet\nTap the folder icon on the right to view all device & USB videos")
-                }
-                emptyView.visibility = if (list.isEmpty()) View.VISIBLE else View.GONE
-                val totalBytes = downloadedVideos.sumOf { it.sizeBytes }
-                tvSummary.text = tr(
-                    "共 ${downloadedVideos.size} 部 (${StoragePaths.formatBytes(totalBytes)}) · 剩余 ${StoragePaths.formatBytes(freeBytes)}",
-                    "${downloadedVideos.size} videos (${StoragePaths.formatBytes(totalBytes)}) · Free ${StoragePaths.formatBytes(freeBytes)}"
-                )
-            }
+        renderJob = scope.launch {
+            val model = withContext(Dispatchers.Default) {
+                val hasFullPerm = LocalVideoScanner.hasAllFilesAccess(context)
+                var effectiveMode = modeSnap
+                var effectiveFolder = folderSnap
 
-            MODE_SINGLE_FOLDER -> {
-                val activeBucket = folderBuckets.firstOrNull {
-                    it.canonicalPath == selectedFolderCanon && it.canonicalPath !in hiddenFolders
-                }
-                if (activeBucket == null) {
-                    currentMode = MODE_ALL_ENABLED
-                    selectedFolderCanon = ""
-                    DownloadRepository.setVideoLibraryMode(currentMode, "")
-                    syncScopeFilterButtonUi()
-                    applyFilterAndSort()
-                    return
-                }
-                tvHeaderTitle.text = activeBucket.folderName
-                val list = sortVideos(
-                    if (q.isEmpty()) activeBucket.videos
-                    else activeBucket.videos.filter { it.name.lowercase().contains(q) }
-                )
-                adapter.submit(list, showFolderTag = false)
-                emptyView.text = if (q.isNotEmpty()) {
-                    tr("该目录下未找到匹配视频", "No matching videos in this folder")
-                } else {
-                    tr("该目录暂无视频", "No videos in this folder")
-                }
-                emptyView.visibility = if (list.isEmpty()) View.VISIBLE else View.GONE
-                tvSummary.text = tr(
-                    "共 ${activeBucket.videos.size} 部 (${StoragePaths.formatBytes(activeBucket.totalBytes)}) · 剩余 ${StoragePaths.formatBytes(freeBytes)}",
-                    "${activeBucket.videos.size} videos (${StoragePaths.formatBytes(activeBucket.totalBytes)}) · Free ${StoragePaths.formatBytes(freeBytes)}"
-                )
-            }
-
-            else -> {
-                tvHeaderTitle.text = tr("所有视频", "All Videos")
-                val enabledBuckets = folderBuckets.filter { it.canonicalPath !in hiddenFolders }
-                val enabledRaw = enabledBuckets.flatMap { it.videos }
-                val list = sortVideos(
-                    if (q.isEmpty()) enabledRaw
-                    else enabledRaw.filter {
-                        it.name.lowercase().contains(q) || it.folderLabel.lowercase().contains(q)
+                var activeBucket: VideoFolderBucket? = null
+                if (effectiveMode == MODE_SINGLE_FOLDER) {
+                    activeBucket = bucketsSnap.firstOrNull {
+                        it.canonicalPath == effectiveFolder && it.canonicalPath !in hiddenSnap
                     }
-                )
-                adapter.submit(list, showFolderTag = true)
-                emptyView.text = when {
-                    q.isNotEmpty() -> tr("未找到匹配「$filterQuery」的视频", "No videos matching \"$filterQuery\"")
-                    folderBuckets.isNotEmpty() && enabledBuckets.isEmpty() ->
-                        tr("所有目录均已被隐藏\n点击搜索框右侧目录按钮可重新勾选要显示的文件夹", "All folders are hidden\nTap the folder filter icon to re-enable folders")
-                    else -> tr("设备中暂无可播放的视频文件", "No playable video files on device")
+                    if (activeBucket == null) {
+                        effectiveMode = MODE_ALL_ENABLED
+                        effectiveFolder = ""
+                    }
                 }
-                emptyView.visibility = if (list.isEmpty()) View.VISIBLE else View.GONE
-                val totalBytes = enabledRaw.sumOf { it.sizeBytes }
-                tvSummary.text = tr(
-                    "共 ${enabledRaw.size} 部 (${StoragePaths.formatBytes(totalBytes)}) · 剩余 ${StoragePaths.formatBytes(freeBytes)}",
-                    "${enabledRaw.size} videos (${StoragePaths.formatBytes(totalBytes)}) · Free ${StoragePaths.formatBytes(freeBytes)}"
+
+                val now = System.currentTimeMillis()
+                val freeBytes = if (cachedFreeBytes >= 0L && now - cachedFreeBytesAtMs < 8_000L && effectiveMode != MODE_SINGLE_FOLDER) {
+                    cachedFreeBytes
+                } else {
+                    val statPath = if (effectiveMode == MODE_SINGLE_FOLDER && effectiveFolder.isNotBlank()) {
+                        effectiveFolder
+                    } else {
+                        Environment.getExternalStorageDirectory().path
+                    }
+                    val b = try {
+                        StatFs(statPath).availableBytes
+                    } catch (_: Exception) {
+                        0L
+                    }
+                    if (effectiveMode != MODE_SINGLE_FOLDER) {
+                        cachedFreeBytes = b
+                        cachedFreeBytesAtMs = now
+                    }
+                    b
+                }
+
+                val q = querySnap.lowercase(Locale.ROOT)
+                val showFolderTag: Boolean
+                val headerTitle: String
+                val emptyText: String
+                val summaryText: String
+                val rawSource: List<LocalVideoItem>
+
+                when (effectiveMode) {
+                    MODE_DOWNLOADED -> {
+                        showFolderTag = false
+                        headerTitle = tr("FastVideo 下载", "FastVideo Downloads")
+                        rawSource = if (q.isEmpty()) dlSnap else dlSnap.filter { it.name.lowercase(Locale.ROOT).contains(q) }
+                        emptyText = if (q.isNotEmpty()) {
+                            tr("未找到匹配「$querySnap」的视频", "No videos matching \"$querySnap\"")
+                        } else {
+                            tr("FastVideo 下载目录暂无视频\n点击搜索框右侧目录图标可切换查看全机与外接 U 盘视频", "No downloaded videos yet\nTap the folder icon on the right to view all device & USB videos")
+                        }
+                        val totalBytes = dlSnap.sumOf { it.sizeBytes }
+                        summaryText = tr(
+                            "共 ${dlSnap.size} 部 (${StoragePaths.formatBytes(totalBytes)}) · 剩余 ${StoragePaths.formatBytes(freeBytes)}",
+                            "${dlSnap.size} videos (${StoragePaths.formatBytes(totalBytes)}) · Free ${StoragePaths.formatBytes(freeBytes)}"
+                        )
+                    }
+
+                    MODE_SINGLE_FOLDER -> {
+                        val bkt = activeBucket!!
+                        showFolderTag = false
+                        headerTitle = bkt.folderName
+                        rawSource = if (q.isEmpty()) bkt.videos else bkt.videos.filter { it.name.lowercase(Locale.ROOT).contains(q) }
+                        emptyText = if (q.isNotEmpty()) {
+                            tr("该目录下未找到匹配视频", "No matching videos in this folder")
+                        } else {
+                            tr("该目录暂无视频", "No videos in this folder")
+                        }
+                        summaryText = tr(
+                            "共 ${bkt.videos.size} 部 (${StoragePaths.formatBytes(bkt.totalBytes)}) · 剩余 ${StoragePaths.formatBytes(freeBytes)}",
+                            "${bkt.videos.size} videos (${StoragePaths.formatBytes(bkt.totalBytes)}) · Free ${StoragePaths.formatBytes(freeBytes)}"
+                        )
+                    }
+
+                    else -> {
+                        showFolderTag = true
+                        headerTitle = tr("所有视频", "All Videos")
+                        val enabledBuckets = bucketsSnap.filter { it.canonicalPath !in hiddenSnap }
+                        val enabledCount = enabledBuckets.sumOf { it.videos.size }
+                        val enabledRaw = ArrayList<LocalVideoItem>(enabledCount)
+                        var totalBytes = 0L
+                        for (b in enabledBuckets) {
+                            enabledRaw.addAll(b.videos)
+                            totalBytes += b.totalBytes
+                        }
+                        rawSource = if (q.isEmpty()) {
+                            enabledRaw
+                        } else {
+                            enabledRaw.filter {
+                                it.name.lowercase(Locale.ROOT).contains(q) || it.folderLabel.lowercase(Locale.ROOT).contains(q)
+                            }
+                        }
+                        emptyText = when {
+                            q.isNotEmpty() -> tr("未找到匹配「$querySnap」的视频", "No videos matching \"$querySnap\"")
+                            bucketsSnap.isNotEmpty() && enabledBuckets.isEmpty() ->
+                                tr("所有目录均已被隐藏\n点击搜索框右侧目录按钮可重新勾选要显示的文件夹", "All folders are hidden\nTap the folder filter icon to re-enable folders")
+                            else -> tr("设备中暂无可播放的视频文件", "No playable video files on device")
+                        }
+                        summaryText = tr(
+                            "共 ${enabledRaw.size} 部 (${StoragePaths.formatBytes(totalBytes)}) · 剩余 ${StoragePaths.formatBytes(freeBytes)}",
+                            "${enabledRaw.size} videos (${StoragePaths.formatBytes(totalBytes)}) · Free ${StoragePaths.formatBytes(freeBytes)}"
+                        )
+                    }
+                }
+
+                val sorted = sortVideosFast(rawSource, sortSnap, ascSnap)
+                val newRows = ArrayList<VideoRowSnapshot>(sorted.size)
+                for (v in sorted) {
+                    val p = v.file.absolutePath
+                    val cachedMeta = DownloadRepository.getCachedVideoMeta(p, v.sizeBytes)
+                    val durMs = cachedMeta?.durationMs?.takeIf { it > 0L }
+                        ?: durationCache[p]?.takeIf { it > 0L }
+                        ?: v.durationMs
+                    val res = cachedMeta?.resolution?.takeIf { it.isNotBlank() } ?: v.resolution
+                    val resumeSec = DownloadRepository.getResumePosition(p) / 1000L
+                    newRows.add(
+                        VideoRowSnapshot(
+                            item = v,
+                            path = p,
+                            sizeBytes = v.sizeBytes,
+                            lastModified = v.lastModified,
+                            resumeSec = if (resumeSec >= 5L) resumeSec else 0L,
+                            durationSec = if (durMs > 0L) durMs / 1000L else -1L,
+                            resolution = res,
+                            folderLabel = v.folderLabel
+                        )
+                    )
+                }
+
+                val identical = !forceMetaRefresh &&
+                    prevShowFolder == showFolderTag &&
+                    prevRows.size == newRows.size &&
+                    prevRows.indices.all { i ->
+                        val a = prevRows[i]
+                        val b = newRows[i]
+                        a.path == b.path &&
+                            a.sizeBytes == b.sizeBytes &&
+                            a.lastModified == b.lastModified &&
+                            a.resumeSec == b.resumeSec &&
+                            a.durationSec == b.durationSec &&
+                            a.resolution == b.resolution &&
+                            (!showFolderTag || a.folderLabel == b.folderLabel)
+                    }
+
+                val diff = if (identical) {
+                    null
+                } else {
+                    DiffUtil.calculateDiff(object : DiffUtil.Callback() {
+                        override fun getOldListSize(): Int = prevRows.size
+                        override fun getNewListSize(): Int = newRows.size
+
+                        override fun areItemsTheSame(oldItemPosition: Int, newItemPosition: Int): Boolean {
+                            return prevRows[oldItemPosition].path == newRows[newItemPosition].path
+                        }
+
+                        override fun areContentsTheSame(oldItemPosition: Int, newItemPosition: Int): Boolean {
+                            if (forceMetaRefresh || prevShowFolder != showFolderTag) return false
+                            val a = prevRows[oldItemPosition]
+                            val b = newRows[newItemPosition]
+                            return a.sizeBytes == b.sizeBytes &&
+                                a.lastModified == b.lastModified &&
+                                a.resumeSec == b.resumeSec &&
+                                a.durationSec == b.durationSec &&
+                                a.resolution == b.resolution &&
+                                (!showFolderTag || a.folderLabel == b.folderLabel) &&
+                                a.item.name == b.item.name
+                        }
+
+                        override fun getChangePayload(oldItemPosition: Int, newItemPosition: Int): Any? {
+                            val a = prevRows[oldItemPosition]
+                            val b = newRows[newItemPosition]
+                            if (a.sizeBytes == b.sizeBytes && a.lastModified == b.lastModified) {
+                                return PAYLOAD_META_ONLY
+                            }
+                            return null
+                        }
+                    }, false)
+                }
+
+                ComputedUiModel(
+                    resolvedMode = effectiveMode,
+                    resolvedFolderCanon = effectiveFolder,
+                    headerTitle = headerTitle,
+                    summaryText = summaryText,
+                    emptyText = emptyText,
+                    showPermBanner = (effectiveMode != MODE_DOWNLOADED && !hasFullPerm),
+                    showFolderTag = showFolderTag,
+                    rows = newRows,
+                    diffResult = diff
                 )
+            }
+
+            if (model.resolvedMode != currentMode || model.resolvedFolderCanon != selectedFolderCanon) {
+                currentMode = model.resolvedMode
+                selectedFolderCanon = model.resolvedFolderCanon
+                DownloadRepository.setVideoLibraryMode(currentMode, selectedFolderCanon)
+                syncScopeFilterButtonUi()
+            }
+
+            permBanner.visibility = if (model.showPermBanner) View.VISIBLE else View.GONE
+            tvHeaderTitle.text = model.headerTitle
+            tvSummary.text = model.summaryText
+            emptyView.text = model.emptyText
+            emptyView.visibility = if (model.rows.isEmpty()) View.VISIBLE else View.GONE
+            hasRenderedOnce = true
+
+            if (model.diffResult != null) {
+                adapter.applyDiff(model.rows, model.showFolderTag, model.diffResult)
+            }
+            if (scrollToTop && model.rows.isNotEmpty()) {
+                rv.scrollToPosition(0)
             }
         }
     }
 
-    private fun sortVideos(input: List<LocalVideoItem>): List<LocalVideoItem> {
-        return when (sortMode) {
-            SortMode.NEWEST -> input.sortedByDescending { it.lastModified }
-            SortMode.LARGEST -> input.sortedByDescending { it.sizeBytes }
-            SortMode.NAME -> input.sortedBy { it.name.lowercase() }
+    private fun sortVideosFast(
+        input: List<LocalVideoItem>,
+        mode: SortMode,
+        ascending: Boolean
+    ): List<LocalVideoItem> {
+        if (input.size <= 1) return input
+        return when (mode) {
+            SortMode.NEWEST -> if (ascending) input.sortedBy { it.lastModified } else input.sortedByDescending { it.lastModified }
+            SortMode.LARGEST -> if (ascending) input.sortedBy { it.sizeBytes } else input.sortedByDescending { it.sizeBytes }
+            SortMode.NAME -> input.sortedWith { a, b ->
+                val cmp = LocalVideoScanner.compareNaturalNames(a.name, b.name)
+                if (ascending) cmp else -cmp
+            }
         }
     }
 
@@ -627,7 +1039,6 @@ class VideosViewController(
                 )
             }
             else -> {
-                // When playing from "所有视频", lock playlist to that video's own folder so episode/series auto-next stays clean
                 PlayerActivity.launchLocal(
                     context = context,
                     file = item.file,
@@ -639,13 +1050,36 @@ class VideosViewController(
     }
 
     private inner class VideoAdapter : RecyclerView.Adapter<VideoVH>() {
-        private var items: List<LocalVideoItem> = emptyList()
+        private var rows: MutableList<VideoRowSnapshot> = ArrayList()
         private var showFolder: Boolean = false
 
-        fun submit(newItems: List<LocalVideoItem>, showFolderTag: Boolean) {
-            items = newItems
+        fun currentRowsSnapshot(): List<VideoRowSnapshot> = ArrayList(rows)
+        fun currentShowFolderTag(): Boolean = showFolder
+
+        fun applyDiff(
+            newRows: List<VideoRowSnapshot>,
+            showFolderTag: Boolean,
+            diffResult: DiffUtil.DiffResult
+        ) {
+            rows = ArrayList(newRows)
             showFolder = showFolderTag
-            notifyDataSetChanged()
+            diffResult.dispatchUpdatesTo(this)
+        }
+
+        /**
+         * O(N) in-memory check (no IO!) when returning from PlayerActivity or re-selecting tab:
+         * updates ONLY the specific item whose watched resume position changed, zero thumbnail rebind!
+         */
+        fun refreshResumePositionsIfChanged() {
+            for (i in rows.indices) {
+                val old = rows[i]
+                val rawSec = DownloadRepository.getResumePosition(old.path) / 1000L
+                val normSec = if (rawSec >= 5L) rawSec else 0L
+                if (normSec != old.resumeSec) {
+                    rows[i] = old.copy(resumeSec = normSec)
+                    notifyItemChanged(i, PAYLOAD_META_ONLY)
+                }
+            }
         }
 
         override fun onCreateViewHolder(parent: ViewGroup, viewType: Int): VideoVH {
@@ -663,10 +1097,18 @@ class VideosViewController(
             return VideoVH(row)
         }
 
-        override fun getItemCount(): Int = items.size
+        override fun getItemCount(): Int = rows.size
 
         override fun onBindViewHolder(holder: VideoVH, position: Int) {
-            holder.bind(items[position], showFolder)
+            holder.bind(rows[position], showFolder, metaOnly = false)
+        }
+
+        override fun onBindViewHolder(holder: VideoVH, position: Int, payloads: MutableList<Any>) {
+            if (payloads.isNotEmpty() && payloads.all { it == PAYLOAD_META_ONLY }) {
+                holder.bind(rows[position], showFolder, metaOnly = true)
+            } else {
+                holder.bind(rows[position], showFolder, metaOnly = false)
+            }
         }
     }
 
@@ -755,41 +1197,27 @@ class VideosViewController(
             row.addView(btnMore)
         }
 
-        fun bind(item: LocalVideoItem, showFolderTag: Boolean) {
-            boundPath = item.file.absolutePath
-            tvName.text = item.name
-            val resumeMs = DownloadRepository.getResumePosition(boundPath)
-            val resumeText = if (resumeMs > 5_000L) {
-                tr(" · 上次看到 ${StoragePaths.formatDurationSec(resumeMs / 1000L)}", " · Watched ${StoragePaths.formatDurationSec(resumeMs / 1000L)}")
-            } else ""
-            val folderPart = if (showFolderTag && item.folderLabel.isNotBlank()) {
-                " · ${item.folderLabel}"
-            } else ""
-            tvMeta.text = "${StoragePaths.formatBytes(item.sizeBytes)} · ${item.file.extension.uppercase()}$folderPart$resumeText"
+        fun bind(snap: VideoRowSnapshot, showFolderTag: Boolean, metaOnly: Boolean) {
+            val item = snap.item
+            val path = snap.path
+            val samePath = (boundPath == path)
+            boundPath = path
 
-            val cachedMeta = DownloadRepository.getCachedVideoMeta(boundPath, item.sizeBytes)
-            val cachedBmp = memCache.get(boundPath)
+            tvName.text = item.name
+            val resumeText = if (snap.resumeSec >= 5L) {
+                tr(" · 上次看到 ${StoragePaths.formatDurationSec(snap.resumeSec)}", " · Watched ${StoragePaths.formatDurationSec(snap.resumeSec)}")
+            } else ""
+            val folderPart = if (showFolderTag && snap.folderLabel.isNotBlank()) {
+                " · ${snap.folderLabel}"
+            } else ""
+            val extLabel = item.file.name.substringAfterLast('.', "").uppercase(Locale.ROOT)
+            tvMeta.text = "${StoragePaths.formatBytes(snap.sizeBytes)} · $extLabel$folderPart$resumeText"
+
+            val cachedMeta = DownloadRepository.getCachedVideoMeta(path, snap.sizeBytes)
             val cachedDur = cachedMeta?.durationMs?.takeIf { it > 0L }
-                ?: durationCache[boundPath]?.takeIf { it > 0L }
+                ?: durationCache[path]?.takeIf { it > 0L }
                 ?: item.durationMs
-            val resLabel = cachedMeta?.resolution?.takeIf { it.isNotBlank() } ?: item.resolution
-            thumbJob?.cancel()
-            thumbJob = null
-            if (cachedBmp != null && (cachedDur > 0L || cachedMeta != null)) {
-                ivThumb.setImageBitmap(cachedBmp)
-            } else {
-                if (cachedBmp != null) ivThumb.setImageBitmap(cachedBmp) else ivThumb.setImageDrawable(null)
-                thumbJob = decodeThumbnailForView(item, boundPath) { bmp, durMs, decodedRes ->
-                    if (boundPath == item.file.absolutePath) {
-                        if (bmp != null) ivThumb.setImageBitmap(bmp)
-                        bindResolutionBadge(item.resolution.ifBlank { decodedRes })
-                        if (durMs > 0L) {
-                            tvDurBadge.text = StoragePaths.formatDurationSec(durMs / 1000L)
-                            tvDurBadge.visibility = View.VISIBLE
-                        }
-                    }
-                }
-            }
+            val resLabel = cachedMeta?.resolution?.takeIf { it.isNotBlank() } ?: snap.resolution
 
             bindResolutionBadge(resLabel)
             if (cachedDur > 0L) {
@@ -804,6 +1232,35 @@ class VideosViewController(
             }
             btnMore.setOnClickListener {
                 showVideoMenu(item, btnMore)
+            }
+
+            if (metaOnly && samePath) {
+                return
+            }
+
+            val cachedBmp = memCache.get(path)
+            val hasFullMeta = cachedMeta != null && (cachedMeta.durationMs > 0L || cachedMeta.resolution.isNotBlank())
+            val alreadyProbed = cachedDur > 0L || hasFullMeta || path in probedZeroDurPaths
+            thumbJob?.cancel()
+            thumbJob = null
+            if (cachedBmp != null && alreadyProbed) {
+                ivThumb.setImageBitmap(cachedBmp)
+            } else {
+                if (cachedBmp != null) {
+                    ivThumb.setImageBitmap(cachedBmp)
+                } else if (!samePath) {
+                    ivThumb.setImageDrawable(null)
+                }
+                thumbJob = decodeThumbnailForView(item, path) { bmp, durMs, decodedRes ->
+                    if (boundPath == path) {
+                        if (bmp != null) ivThumb.setImageBitmap(bmp)
+                        bindResolutionBadge(item.resolution.ifBlank { decodedRes })
+                        if (durMs > 0L) {
+                            tvDurBadge.text = StoragePaths.formatDurationSec(durMs / 1000L)
+                            tvDurBadge.visibility = View.VISIBLE
+                        }
+                    }
+                }
             }
         }
 
@@ -833,7 +1290,6 @@ class VideosViewController(
     ): Job {
         return scope.launch {
             val (bmp, durMs, resLabel) = withContext(Dispatchers.IO) {
-                val thumbDir = File(context.cacheDir, "video_thumbs").apply { mkdirs() }
                 val cacheFile = File(thumbDir, "th_${path.hashCode()}_${item.sizeBytes}.jpg")
                 val cachedMeta = DownloadRepository.getCachedVideoMeta(path, item.sizeBytes)
                 var dur = cachedMeta?.durationMs?.takeIf { it > 0L }
@@ -844,7 +1300,9 @@ class VideosViewController(
                     BitmapFactory.decodeFile(cacheFile.absolutePath)
                 } else null
 
-                if (bitmap == null || dur <= 0L || res.isBlank()) {
+                val hasFullMeta = cachedMeta != null && (cachedMeta.durationMs > 0L || cachedMeta.resolution.isNotBlank())
+                var probedLandscape: Boolean? = cachedMeta?.isLandscape
+                if (bitmap == null || (dur <= 0L && !hasFullMeta)) {
                     metaDecodeSemaphore.withPermit {
                         val mmr = MediaMetadataRetriever()
                         try {
@@ -854,13 +1312,18 @@ class VideosViewController(
                             }
                             var vw = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: 0
                             var vh = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 0
-                            if (bitmap == null || vw <= 0 || vh <= 0) {
+                            val vrot = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull() ?: 0
+                            val rotNorm = ((vrot % 360) + 360) % 360
+                            val swapAxes = (rotNorm == 90 || rotNorm == 270)
+                            if ( bitmap == null || vw <= 0 || vh <= 0) {
                                 val frameAt = if (dur > 20_000L) 10_000_000L else 1_000_000L
+                                val dispW0 = if (swapAxes) vh else vw
+                                val dispH0 = if (swapAxes) vw else vh
                                 val targetW = 320
-                                val targetH = if (vw > 0 && vh > 0) {
-                                    ((vh.toFloat() / vw) * targetW).toInt().coerceAtLeast(180)
+                                val targetH = if (dispW0 > 0 && dispH0 > 0) {
+                                    ((dispH0.toFloat() / dispW0) * targetW).toInt().coerceAtLeast(180)
                                 } else 180
-                                val scaled = if (vw > 0 && vh > 0) {
+                                val scaled = if (dispW0 > 0 && dispH0 > 0) {
                                     mmr.getScaledFrameAtTime(frameAt, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, targetW, targetH)
                                 } else {
                                     val raw = mmr.getFrameAtTime(frameAt, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
@@ -880,6 +1343,11 @@ class VideosViewController(
                                     }
                                 }
                             }
+                            val dispW = if (swapAxes) vh else vw
+                            val dispH = if (swapAxes) vw else vh
+                            if (dispW > 0 && dispH > 0) {
+                                probedLandscape = dispW > dispH
+                            }
                             val computedRes = StoragePaths.resolutionLabelOf(vw, vh)
                             if (computedRes.isNotBlank()) {
                                 res = computedRes
@@ -893,13 +1361,16 @@ class VideosViewController(
                 if (res.isBlank()) {
                     res = StoragePaths.guessResolutionFromName(item.name)
                 }
-                if (dur > 0L || res.isNotBlank()) {
-                    DownloadRepository.putCachedVideoMeta(path, item.sizeBytes, dur.coerceAtLeast(0L), res)
-                }
+                bitmap?.prepareToDraw()
+                DownloadRepository.putCachedVideoMeta(path, item.sizeBytes, dur.coerceAtLeast(0L), res, probedLandscape)
                 Triple(bitmap, dur, res)
             }
             if (bmp != null) memCache.put(path, bmp)
-            if (durMs > 0L) durationCache[path] = durMs
+            if (durMs > 0L) {
+                durationCache[path] = durMs
+            } else {
+                probedZeroDurPaths.add(path)
+            }
             item.durationMs = durMs
             if (resLabel.isNotBlank()) item.resolution = resLabel
             onReady(bmp, durMs, resLabel)
@@ -920,7 +1391,7 @@ class VideosViewController(
                 val newBase = StoragePaths.sanitizeFileName(rawName)
                 val dest = File(item.file.parentFile, "$newBase.${item.file.extension}")
                 if (item.file.renameTo(dest)) {
-                    reloadVideos()
+                    scheduleIncrementalReconcile(forceExistenceVerify = true, bypassThrottle = true)
                 } else {
                     Toast.makeText(context, tr("重命名失败", "Rename failed"), Toast.LENGTH_SHORT).show()
                 }
@@ -930,7 +1401,7 @@ class VideosViewController(
                 if (srt.exists()) srt.delete()
                 if (item.file.delete()) {
                     Toast.makeText(context, tr("已删除并释放空间", "File deleted"), Toast.LENGTH_SHORT).show()
-                    reloadVideos()
+                    scheduleIncrementalReconcile(forceExistenceVerify = true, bypassThrottle = true)
                 } else {
                     Toast.makeText(context, tr("删除失败，请检查所有文件管理权限", "Delete failed · Check storage permission"), Toast.LENGTH_SHORT).show()
                 }
@@ -957,7 +1428,6 @@ class VideosViewController(
             override fun draw(canvas: Canvas) {
                 val cx = bounds.exactCenterX()
                 val cy = bounds.exactCenterY()
-                // Crisp folder outline with two subtle filter sliders inside
                 path.reset()
                 path.moveTo(cx - dpF(6.8f), cy - dpF(5.2f))
                 path.lineTo(cx - dpF(1.8f), cy - dpF(5.2f))

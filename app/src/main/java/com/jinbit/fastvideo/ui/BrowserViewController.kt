@@ -1358,9 +1358,14 @@ class BrowserViewController(
         view.evaluateJavascript(js, null)
     }
 
-    fun pauseAllWebMedia() {
+    fun pauseAllWebMedia(asyncPost: Boolean = false) {
         for (t in tabs) {
-            pauseWebViewMedia(t.webView)
+            if (t.isHomeVisible) continue
+            if (asyncPost) {
+                t.webView.post { pauseWebViewMedia(t.webView) }
+            } else {
+                pauseWebViewMedia(t.webView)
+            }
         }
     }
 
@@ -1375,6 +1380,7 @@ class BrowserViewController(
     }
 
     fun dismissUrlInputAndKeyboard() {
+        if (!urlInput.hasFocus()) return
         val imm = context.getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
         imm?.hideSoftInputFromWindow(urlInput.windowToken, 0)
         urlInput.clearFocus()

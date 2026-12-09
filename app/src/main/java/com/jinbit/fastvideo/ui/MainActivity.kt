@@ -22,6 +22,7 @@ import android.provider.Settings
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
+import android.view.ViewGroup
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.view.inputmethod.InputMethodManager
@@ -56,6 +57,7 @@ class MainActivity : AppCompatActivity() {
     private val tabIcons = mutableListOf<ImageView>()
     private lateinit var tvDownloadBadge: TextView
     private var currentTab = 0
+    private var tabsPromotedToResident = false
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -108,6 +110,15 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
+        lifecycleScope.launch {
+            delay(400L)
+            videosController.prewarmInBackground()
+            if (!tabsPromotedToResident && !isFinishing && !isDestroyed) {
+                tabsPromotedToResident = true
+                syncTabVisibilities()
+            }
+        }
+
         if (DownloadRepository.isAutoCheckUpdateEnabled() && AppUpdater.shouldRunStartupAutoCheck()) {
             lifecycleScope.launch {
                 delay(1200L)
@@ -148,7 +159,7 @@ class MainActivity : AppCompatActivity() {
         super.onResume()
         AppUpdater.resumePendingInstallIfAllowed(this)
         if (currentTab == 1) downloadsController.refreshStorageLabel()
-        if (currentTab == 2) videosController.reloadVideos()
+        if (currentTab == 2) videosController.onHostResume()
     }
 
     private fun refreshLanguageTexts() {
@@ -289,24 +300,27 @@ class MainActivity : AppCompatActivity() {
 
     private fun switchTab(index: Int) {
         val next = index.coerceIn(0, 2)
-        // Always dismiss soft keyboard & clear focus when switching tabs!
+        val prev = currentTab
         browserController.dismissUrlInputAndKeyboard()
         currentFocus?.let { focused ->
-            val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
-            imm?.hideSoftInputFromWindow(focused.windowToken, 0)
-            focused.clearFocus()
+            if (focused is android.widget.EditText) {
+                val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as? InputMethodManager
+                imm?.hideSoftInputFromWindow(focused.windowToken, 0)
+                focused.clearFocus()
+            }
         }
-        if (next != 0) {
-            browserController.pauseAllWebMedia()
+        if (prev == 0 && next != 0) {
+            browserController.pauseAllWebMedia(asyncPost = true)
         }
 
         currentTab = next
-        browserController.rootView.visibility = if (currentTab == 0) View.VISIBLE else View.GONE
-        downloadsController.rootView.visibility = if (currentTab == 1) View.VISIBLE else View.GONE
-        videosController.rootView.visibility = if (currentTab == 2) View.VISIBLE else View.GONE
+        if (currentTab != 0) {
+            tabsPromotedToResident = true
+        }
+        syncTabVisibilities()
 
         if (currentTab == 1) downloadsController.refreshStorageLabel()
-        if (currentTab == 2) videosController.reloadVideos()
+        if (currentTab == 2) videosController.onTabSelected()
 
         val activeColor = Color.parseColor("#18B368")
         val idleColor = Color.parseColor("#8A9099")
@@ -316,6 +330,29 @@ class MainActivity : AppCompatActivity() {
             tabLabels[i].setTextColor(c)
             tabLabels[i].typeface = if (sel) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
             tabIcons[i].setImageDrawable(createTabIconDrawable(i, c))
+        }
+    }
+
+    private fun syncTabVisibilities() {
+        applySingleTabState(browserController.rootView, active = (currentTab == 0))
+        applySingleTabState(downloadsController.rootView, active = (currentTab == 1))
+        applySingleTabState(videosController.rootView, active = (currentTab == 2))
+    }
+
+    private fun applySingleTabState(tabRoot: ViewGroup, active: Boolean) {
+        if (active) {
+            if (tabRoot.visibility != View.VISIBLE) {
+                tabRoot.visibility = View.VISIBLE
+            }
+            tabRoot.descendantFocusability = ViewGroup.FOCUS_AFTER_DESCENDANTS
+            tabRoot.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_AUTO
+        } else {
+            val hiddenVis = if (tabsPromotedToResident) View.INVISIBLE else View.GONE
+            if (tabRoot.visibility != hiddenVis) {
+                tabRoot.visibility = hiddenVis
+            }
+            tabRoot.descendantFocusability = ViewGroup.FOCUS_BLOCK_DESCENDANTS
+            tabRoot.importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
         }
     }
 

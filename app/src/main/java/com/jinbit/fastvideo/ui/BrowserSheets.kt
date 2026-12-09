@@ -170,6 +170,7 @@ object BrowserSheets {
         anchorView: View?,
         initialWidthDp: Int,
         initialHasTextInput: Boolean = false,
+        alignToAnchorRight: Boolean = false,
         initialBuilder: (PopoverSession) -> View
     ) {
         val dialog = Dialog(context)
@@ -184,14 +185,23 @@ object BrowserSheets {
         val availH = visibleFrame.height().takeIf { it > dp(240, context) } ?: dm.heightPixels
 
         val maxTop = (availH * 0.52f).toInt().coerceAtLeast(dp(56, context))
-        val yTop = if (anchorView != null) {
-            val anchorLoc = IntArray(2)
+        val anchorLoc = IntArray(2)
+        if (anchorView != null) {
             anchorView.getLocationOnScreen(anchorLoc)
+        }
+        val yTop = if (anchorView != null) {
             val frameTop = if (visibleFrame.height() > 0) visibleFrame.top else 0
             val rawBelow = anchorLoc[1] + anchorView.height - frameTop + dp(6, context)
             rawBelow.coerceIn(dp(48, context), maxTop)
         } else {
             (availH * 0.22f).toInt().coerceAtLeast(dp(56, context))
+        }
+        val resolvedRightMargin = if (alignToAnchorRight && anchorView != null && anchorView.width > 0) {
+            val rawRight = dm.widthPixels - (anchorLoc[0] + anchorView.width)
+            val maxRight = (dm.widthPixels - initWidth - dp(10, context)).coerceAtLeast(dp(10, context))
+            rawRight.coerceIn(dp(10, context), maxRight)
+        } else {
+            dp(10, context)
         }
 
         val scrim = FrameLayout(context).apply {
@@ -216,7 +226,7 @@ object BrowserSheets {
             cardOuter,
             FrameLayout.LayoutParams(initWidth, WRAP_CONTENT, Gravity.TOP or Gravity.END).apply {
                 topMargin = yTop
-                rightMargin = dp(10, context)
+                rightMargin = resolvedRightMargin
             }
         )
 
@@ -2768,6 +2778,134 @@ object BrowserSheets {
             )
             body.addView(secondRow, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
             outer.addView(body)
+            outer
+        }
+    }
+
+    fun showVideoSortPopover(
+        context: Context,
+        anchorView: View?,
+        selectedField: Int,
+        isAscending: Boolean,
+        onSelected: (fieldIndex: Int, ascending: Boolean) -> Unit
+    ) {
+        openPopoverSession(context, anchorView, initialWidthDp = 208, alignToAnchorRight = true) { session ->
+            val outer = LinearLayout(context).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(0, dp(4, context), 0, dp(4, context))
+            }
+
+            fun createCheckmarkDrawable(): Drawable {
+                val density = context.resources.displayMetrics.density
+                return object : Drawable() {
+                    private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                        color = Color.parseColor("#18B368")
+                        style = Paint.Style.STROKE
+                        strokeWidth = 2.0f * density
+                        strokeCap = Paint.Cap.ROUND
+                        strokeJoin = Paint.Join.ROUND
+                    }
+                    private val path = Path()
+
+                    override fun getIntrinsicWidth(): Int = (16 * density).toInt()
+                    override fun getIntrinsicHeight(): Int = (16 * density).toInt()
+
+                    override fun draw(canvas: Canvas) {
+                        val cx = bounds.exactCenterX()
+                        val cy = bounds.exactCenterY()
+                        path.reset()
+                        path.moveTo(cx - 4.8f * density, cy + 0.3f * density)
+                        path.lineTo(cx - 1.3f * density, cy + 3.8f * density)
+                        path.lineTo(cx + 5.2f * density, cy - 3.6f * density)
+                        canvas.drawPath(path, paint)
+                    }
+
+                    override fun setAlpha(alpha: Int) {
+                        paint.alpha = alpha
+                    }
+
+                    override fun setColorFilter(colorFilter: ColorFilter?) {
+                        paint.colorFilter = colorFilter
+                    }
+
+                    @Deprecated("Deprecated in Java")
+                    override fun getOpacity(): Int = PixelFormat.TRANSLUCENT
+                }
+            }
+
+            fun addFullBleedHairline() {
+                outer.addView(View(context).apply {
+                    setBackgroundColor(Color.parseColor("#F1F4F8"))
+                }, LinearLayout.LayoutParams(MATCH_PARENT, dp(1, context)))
+            }
+
+            fun buildMenuRow(label: String, checked: Boolean, onClick: () -> Unit): LinearLayout {
+                return LinearLayout(context).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    setPadding(dp(16, context), dp(12, context), dp(15, context), dp(12, context))
+                    isClickable = true
+                    isFocusable = true
+                    addView(TextView(context).apply {
+                        text = label
+                        setTextSize(TypedValue.COMPLEX_UNIT_SP, 14.2f)
+                        typeface = if (checked) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
+                        setTextColor(Color.parseColor(if (checked) "#18B368" else "#1A1D1F"))
+                    }, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+                    if (checked) {
+                        addView(ImageView(context).apply {
+                            setImageDrawable(createCheckmarkDrawable())
+                        }, LinearLayout.LayoutParams(dp(17, context), dp(17, context)))
+                    }
+                    setOnClickListener {
+                        onClick()
+                        session.dismiss()
+                    }
+                }
+            }
+
+            // Section 1: Sort Field (Apple iOS Files / Notes standard nouns: 日期 / 大小 / 名称)
+            val fields = listOf(
+                Triple(0, tr("日期", "Date"), false),
+                Triple(1, tr("大小", "Size"), false),
+                Triple(2, tr("名称", "Name"), true)
+            )
+            fields.forEachIndexed { idx, (fieldIdx, label, defaultAsc) ->
+                if (idx > 0) addFullBleedHairline()
+                val isCurField = (selectedField == fieldIdx)
+                outer.addView(buildMenuRow(label, checked = isCurField) {
+                    val targetAsc = if (isCurField) !isAscending else defaultAsc
+                    onSelected(fieldIdx, targetAsc)
+                })
+            }
+
+            // iOS UIMenu style grouped section band
+            outer.addView(View(context).apply {
+                setBackgroundColor(Color.parseColor("#F1F4F8"))
+            }, LinearLayout.LayoutParams(MATCH_PARENT, dp(6, context)))
+
+            // Section 2: Contextual Sort Order (Apple official phrasing, no ASCII arrows)
+            val orderOptions: List<Pair<String, Boolean>> = when (selectedField) {
+                0 -> listOf(
+                    tr("最新的排最前", "Newest First") to false,
+                    tr("最旧的排最前", "Oldest First") to true
+                )
+                1 -> listOf(
+                    tr("最大的排最前", "Largest First") to false,
+                    tr("最小的排最前", "Smallest First") to true
+                )
+                else -> listOf(
+                    tr("从 A 到 Z", "A to Z") to true,
+                    tr("从 Z 到 A", "Z to A") to false
+                )
+            }
+            orderOptions.forEachIndexed { idx, (label, ascVal) ->
+                if (idx > 0) addFullBleedHairline()
+                outer.addView(buildMenuRow(label, checked = (isAscending == ascVal)) {
+                    onSelected(selectedField, ascVal)
+                })
+            }
+
             outer
         }
     }

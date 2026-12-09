@@ -120,7 +120,8 @@ data class LocalVideoItem(
 
 data class CachedVideoMeta(
     val durationMs: Long,
-    val resolution: String
+    val resolution: String,
+    val isLandscape: Boolean? = null
 )
 
 object StoragePaths {

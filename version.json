@@ -1,16 +1,16 @@
 {
-  "versionCode": 37,
-  "versionName": "1.4.2",
-  "tagName": "v1.4.2",
-  "apkName": "FastVideo-v1.4.2.apk",
-  "apkSize": 4711120,
-  "sha256": "064fe7258b9011d9f37472788b2cb565603522273c56edbb65aa700b94171b41",
-  "apkUrl": "https://github.com/Dante2055/FastVideo-Android/releases/download/v1.4.2/FastVideo-v1.4.2.apk",
-  "htmlUrl": "https://github.com/Dante2055/FastVideo-Android/releases/tag/v1.4.2",
+  "versionCode": 38,
+  "versionName": "1.4.3",
+  "tagName": "v1.4.3",
+  "apkName": "FastVideo-v1.4.3.apk",
+  "apkSize": 4752515,
+  "sha256": "b04ccc686c2c674223bfb5baa4f142efb0fd0e362e6e7851d3090acaf900179a",
+  "apkUrl": "https://github.com/Dante2055/FastVideo-Android/releases/download/v1.4.3/FastVideo-v1.4.3.apk",
+  "htmlUrl": "https://github.com/Dante2055/FastVideo-Android/releases/tag/v1.4.3",
   "mirrorPrefixes": [
     "https://ghfast.top/",
     "https://gh-proxy.com/"
   ],
-  "notesZh": "• 新增国内无代理网络自动更新支持：并发探测 jsDelivr / 镜像加速通道读取 version.json，下载安装包支持慢速检测与多镜像自动回退，全程流式强校验 SHA-256。",
-  "notesEn": "• Added multi-CDN update manifest check (jsDelivr fallback) and multi-mirror APK download failover with stalled-stream detection and SHA-256 verification."
+  "notesZh": "• 本地视频库持久化索引与增量同步：秒开千部级视频库，切页零卡顿\n• 播放页列表零阻塞重构：共享内存快照与缩略图缓存，秒开顺滑滚动\n• 智能视频方向匹配：竖屏视频直开竖屏满屏、横屏视频自动横屏，右下角随时手动切换\n• 升级双向分组排序菜单：支持日期、大小与自然名称升降序切换",
+  "notesEn": "• Persistent binary video library index with incremental sync for instant large-library loading\n• Zero-stall player playlist drawer sharing in-memory catalog & GPU-prepared thumbnails\n• Auto aspect-ratio orientation (portrait videos open directly in portrait, landscape videos auto-rotate) with manual toggle\n• Grouped bidirectional sort menu (Date, Size, Natural Name ascending/descending)"
 }

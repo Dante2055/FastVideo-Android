@@ -19,6 +19,7 @@ import android.graphics.Typeface
 import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
 import android.media.AudioManager
+import android.media.MediaExtractor
 import android.media.MediaFormat
 import android.media.MediaMetadataRetriever
 import android.net.Uri
@@ -59,6 +60,7 @@ import androidx.media3.common.Format
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
+import androidx.media3.common.VideoSize
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DefaultDataSource
 import androidx.media3.exoplayer.DefaultLoadControl
@@ -81,8 +83,10 @@ import com.jinbit.fastvideo.download.DownloadRepository
 import com.jinbit.fastvideo.model.LocalVideoItem
 import com.jinbit.fastvideo.model.LocalVideoScanner
 import com.jinbit.fastvideo.model.StoragePaths
+import com.jinbit.fastvideo.model.VideoLibraryStore
 import com.jinbit.fastvideo.net.StreamingMediaSupport
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
@@ -152,11 +156,19 @@ class PlayerActivity : AppCompatActivity() {
     private val playlistAdapter = PlaylistAdapter()
     private var allLocalVideos: List<LocalVideoItem> = emptyList()
     private var playlistItems: List<LocalVideoItem> = emptyList()
+    private var playlistIndexByPath: Map<String, Int> = emptyMap()
     private var playlistSortMode: PlaylistSortMode = PlaylistSortMode.NEWEST
+    private var playlistSortAscending: Boolean = false
     private var playLoopMode: PlayLoopMode = PlayLoopMode.LIST_LOOP
     private val shuffleHistoryPaths = LinkedHashSet<String>()
     private var currentLocalPath: String = ""
-    private val thumbDecodeSemaphore = Semaphore(2)
+    private var currentLocalSizeBytes: Long = 0L
+    private var loadPlaylistJob: Job? = null
+    private var sortPlaylistJob: Job? = null
+    private var pendingOpenDrawerWhenLoaded: Boolean = false
+    private var prewarmedDrawerPool: Boolean = false
+    private val thumbDir: File by lazy { File(cacheDir, "video_thumbs").apply { mkdirs() } }
+    private val thumbDecodeSemaphore = Semaphore(3)
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private var isUserSeeking = false
@@ -184,6 +196,10 @@ class PlayerActivity : AppCompatActivity() {
     private var playlistFolderPath: String = ""
     private var currentResizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
     private var autoRetriedOnce = false
+    private var userOverrodeOrientation = false
+
+    private data class QuickJumpBtn(val view: TextView, val fullLabel: String, val compactLabel: String)
+    private val quickJumpBtns = ArrayList<QuickJumpBtn>(6)
 
     private val speedPresets = intArrayOf(1, 2, 3, 4, 6, 8)
 
@@ -236,12 +252,11 @@ class PlayerActivity : AppCompatActivity() {
 
         resumeKey = resolvedFile?.absolutePath ?: uriStr
         currentLocalPath = if (isLocalFile) {
-            if (resolvedFile != null) {
-                try { resolvedFile.canonicalPath } catch (_: Exception) { resolvedFile.absolutePath }
-            } else {
-                try { File(Uri.parse(uriStr).path ?: uriStr).canonicalPath } catch (_: Exception) { uriStr }
-            }
+            resolvedFile?.absolutePath ?: (Uri.parse(uriStr).path ?: uriStr)
         } else ""
+        currentLocalSizeBytes = if (resolvedFile != null && resolvedFile.exists()) {
+            resolvedFile.length()
+        } else 0L
 
         val explicitMode = intent.getStringExtra(EXTRA_PLAYLIST_MODE)
         val explicitFolder = intent.getStringExtra(EXTRA_PLAYLIST_FOLDER).orEmpty()
@@ -264,6 +279,7 @@ class PlayerActivity : AppCompatActivity() {
         }
         playLoopMode = PlayLoopMode.entries[DownloadRepository.getPlayerLoopMode()]
         playlistSortMode = PlaylistSortMode.entries[DownloadRepository.getPlayerPlaylistSort()]
+        playlistSortAscending = DownloadRepository.isPlayerPlaylistSortAscending()
         useSoftwareDecoder = DownloadRepository.isDefaultSoftwareDecoder()
 
         val headers = parseHeadersJson(intent.getStringExtra(EXTRA_HEADERS_JSON))
@@ -272,6 +288,13 @@ class PlayerActivity : AppCompatActivity() {
         currentAudioUriStr = rawAudioUri?.let { sanitizeOnlineStreamUrl(it) }
         currentIsHls = isHls
         currentHeaders = headers
+        userOverrodeOrientation = false
+
+        if (isLocalFile && resolvedFile != null) {
+            probeLocalVideoIsLandscape(resolvedFile)?.let { isLand ->
+                applyTargetVideoOrientation(isLand)
+            }
+        }
 
         buildPlayerUi(title)
         updateOrientationLayout(resources.configuration.orientation)
@@ -308,6 +331,9 @@ class PlayerActivity : AppCompatActivity() {
         super.onConfigurationChanged(newConfig)
         hideSystemBars()
         updateOrientationLayout(newConfig.orientation)
+        if (::controlsRoot.isInitialized) {
+            ViewCompat.requestApplyInsets(controlsRoot)
+        }
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
@@ -483,16 +509,18 @@ class PlayerActivity : AppCompatActivity() {
             }
         )
 
+        quickJumpBtns.clear()
         val jumps = listOf(
-            "<< 10m" to -600_000L,
-            "< 1m" to -60_000L,
-            "< 10s" to -10_000L,
-            "10s >" to 10_000L,
-            "1m >" to 60_000L,
-            "10m >>" to 600_000L
+            Triple("<< 10m", "<<10m", -600_000L),
+            Triple("< 1m", "<1m", -60_000L),
+            Triple("< 10s", "<10s", -10_000L),
+            Triple("10s >", "10s>", 10_000L),
+            Triple("1m >", "1m>", 60_000L),
+            Triple("10m >>", "10m>>", 600_000L)
         )
-        for ((label, deltaMs) in jumps) {
-            val jb = pillButton(label) { seekRelative(deltaMs) }
+        for ((fullLabel, compactLabel, deltaMs) in jumps) {
+            val jb = pillButton(fullLabel) { seekRelative(deltaMs) }
+            quickJumpBtns.add(QuickJumpBtn(jb, fullLabel, compactLabel))
             quickJumpRow.addView(
                 jb,
                 LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply {
@@ -651,6 +679,39 @@ class PlayerActivity : AppCompatActivity() {
             for (b in listOf(btnBack, btnSpeed, btnDecoder, btnRatio)) {
                 b.setPadding(padH, dp(6), padH, dp(6))
             }
+        }
+        if (quickJumpBtns.isNotEmpty()) {
+            val jumpTextSp = if (isPortrait) 11f else 12.5f
+            val jumpPadH = if (isPortrait) dp(6) else dp(11)
+            val jumpPadV = if (isPortrait) dp(5) else dp(6)
+            val jumpMarginH = if (isPortrait) dp(2) else dp(4)
+            for (q in quickJumpBtns) {
+                q.view.text = if (isPortrait) q.compactLabel else q.fullLabel
+                q.view.setTextSize(TypedValue.COMPLEX_UNIT_SP, jumpTextSp)
+                q.view.setPadding(jumpPadH, jumpPadV, jumpPadH, jumpPadV)
+                (q.view.layoutParams as? LinearLayout.LayoutParams)?.apply {
+                    leftMargin = jumpMarginH
+                    rightMargin = jumpMarginH
+                }
+            }
+            val skipW = if (isPortrait) dp(34) else dp(40)
+            val skipH = if (isPortrait) dp(29) else dp(31)
+            val skipMargin = if (isPortrait) dp(3) else dp(6)
+            if (::btnPrevVideo.isInitialized) {
+                (btnPrevVideo.layoutParams as? LinearLayout.LayoutParams)?.apply {
+                    width = skipW
+                    height = skipH
+                    rightMargin = skipMargin
+                }
+            }
+            if (::btnNextVideo.isInitialized) {
+                (btnNextVideo.layoutParams as? LinearLayout.LayoutParams)?.apply {
+                    width = skipW
+                    height = skipH
+                    leftMargin = skipMargin
+                }
+            }
+            btnPrevVideo.parent?.requestLayout()
         }
         if (::playlistPanel.isInitialized) {
             val resStatusBarHeight = resources.getIdentifier("status_bar_height", "dimen", "android")
@@ -1093,6 +1154,20 @@ class PlayerActivity : AppCompatActivity() {
                 if (isPlaying) scheduleAutoHide()
             }
 
+            override fun onVideoSizeChanged(videoSize: VideoSize) {
+                if (videoSize.width <= 0 || videoSize.height <= 0) return
+                val par = if (videoSize.pixelWidthHeightRatio > 0f) videoSize.pixelWidthHeightRatio else 1f
+                val rot = ((videoSize.unappliedRotationDegrees % 360) + 360) % 360
+                val swapAxes = (rot == 90 || rot == 270)
+                val dispW = if (swapAxes) videoSize.height.toFloat() else videoSize.width * par
+                val dispH = if (swapAxes) videoSize.width * par else videoSize.height.toFloat()
+                val isLandscape = dispW > dispH
+                if (isLocalFile && currentLocalPath.startsWith("/") && currentLocalSizeBytes > 0L) {
+                    DownloadRepository.putCachedVideoOrientation(currentLocalPath, currentLocalSizeBytes, isLandscape)
+                }
+                applyTargetVideoOrientation(isLandscape)
+            }
+
             override fun onPlayerError(error: PlaybackException) {
                 loadingSpinner.visibility = View.GONE
                 if (!isLocalFile && !autoRetriedOnce) {
@@ -1260,11 +1335,75 @@ class PlayerActivity : AppCompatActivity() {
     }
 
     private fun toggleOrientation() {
+        userOverrodeOrientation = true
         requestedOrientation = if (resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE) {
             ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
         } else {
             ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
         }
+    }
+
+    private fun applyTargetVideoOrientation(isLandscape: Boolean) {
+        if (userOverrodeOrientation) return
+        val target = if (isLandscape) {
+            ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+        } else {
+            ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+        }
+        if (requestedOrientation != target) {
+            requestedOrientation = target
+        }
+    }
+
+    /**
+     * Ultra-fast (<2ms) local header orientation pre-probe so both vertical (9:16) and
+     * horizontal (16:9) local videos enter their exact target orientation on launch frame 1
+     * without any intermediate rotation flash. Skips removable USB OTG paths to avoid I/O stalls.
+     */
+    private fun probeLocalVideoIsLandscape(file: File): Boolean? {
+        if (!file.exists() || !file.isFile) return null
+        val path = file.absolutePath
+        val sizeBytes = file.length()
+        if (sizeBytes <= 0L) return null
+        DownloadRepository.getCachedVideoOrientation(path, sizeBytes)?.let { return it }
+
+        if (!path.startsWith("/storage/emulated/") && !path.startsWith("/data/")) {
+            return null
+        }
+        val extractor = MediaExtractor()
+        try {
+            extractor.setDataSource(path)
+            val trackCount = extractor.trackCount
+            for (i in 0 until trackCount) {
+                val fmt = extractor.getTrackFormat(i)
+                val mime = fmt.getString(MediaFormat.KEY_MIME) ?: continue
+                if (!mime.startsWith("video/")) continue
+                val w = if (fmt.containsKey(MediaFormat.KEY_WIDTH)) fmt.getInteger(MediaFormat.KEY_WIDTH) else 0
+                val h = if (fmt.containsKey(MediaFormat.KEY_HEIGHT)) fmt.getInteger(MediaFormat.KEY_HEIGHT) else 0
+                if (w <= 0 || h <= 0) continue
+                val rot = if (fmt.containsKey(MediaFormat.KEY_ROTATION)) {
+                    ((fmt.getInteger(MediaFormat.KEY_ROTATION) % 360) + 360) % 360
+                } else 0
+                val par = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R &&
+                    fmt.containsKey(MediaFormat.KEY_PIXEL_ASPECT_RATIO_WIDTH) &&
+                    fmt.containsKey(MediaFormat.KEY_PIXEL_ASPECT_RATIO_HEIGHT)
+                ) {
+                    val pw = fmt.getInteger(MediaFormat.KEY_PIXEL_ASPECT_RATIO_WIDTH)
+                    val ph = fmt.getInteger(MediaFormat.KEY_PIXEL_ASPECT_RATIO_HEIGHT)
+                    if (pw > 0 && ph > 0) pw.toFloat() / ph.toFloat() else 1f
+                } else 1f
+                val swap = (rot == 90 || rot == 270)
+                val dispW = if (swap) h.toFloat() else w * par
+                val dispH = if (swap) w * par else h.toFloat()
+                val isLand = dispW > dispH
+                DownloadRepository.putCachedVideoOrientation(path, sizeBytes, isLand)
+                return isLand
+            }
+        } catch (_: Exception) {
+        } finally {
+            try { extractor.release() } catch (_: Exception) {}
+        }
+        return null
     }
 
     private fun updatePlayPauseLabel() {
@@ -1398,11 +1537,17 @@ class PlayerActivity : AppCompatActivity() {
                 text = label
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
                 gravity = Gravity.CENTER
-                setPadding(dp(10), dp(4), dp(10), dp(4))
+                setPadding(dp(8), dp(4), dp(8), dp(4))
                 setOnClickListener {
-                    playlistSortMode = PlaylistSortMode.entries[idx]
-                    DownloadRepository.setPlayerPlaylistSort(idx)
-                    applyPlaylistSortAndRefresh(scrollToCurrent = true)
+                    if (playlistSortMode.ordinal == idx) {
+                        playlistSortAscending = !playlistSortAscending
+                    } else {
+                        playlistSortMode = PlaylistSortMode.entries[idx]
+                        playlistSortAscending = (playlistSortMode == PlaylistSortMode.NAME)
+                    }
+                    DownloadRepository.setPlayerPlaylistSort(idx, playlistSortAscending)
+                    syncSortTabsUi()
+                    resortPlaylistAsync(scrollToCurrent = true)
                 }
             }
             sortTabViews.add(tab)
@@ -1416,9 +1561,10 @@ class PlayerActivity : AppCompatActivity() {
         playlistRv = RecyclerView(this).apply {
             layoutManager = LinearLayoutManager(this@PlayerActivity)
             adapter = playlistAdapter
+            setHasFixedSize(true)
+            itemAnimator = null
+            setItemViewCacheSize(12)
             clipToPadding = true
-            isVerticalFadingEdgeEnabled = true
-            setFadingEdgeLength(dp(12))
             setPadding(0, dp(2), 0, dp(8))
         }
         playlistPanel.addView(playlistRv, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
@@ -1583,6 +1729,12 @@ class PlayerActivity : AppCompatActivity() {
     private fun syncSortTabsUi() {
         sortTabViews.forEachIndexed { idx, tv ->
             val sel = idx == playlistSortMode.ordinal
+            val baseLabel = when (idx) {
+                0 -> if (sel) tr("日期 ${if (playlistSortAscending) "↑" else "↓"}", "Date ${if (playlistSortAscending) "↑" else "↓"}") else tr("日期", "Date")
+                1 -> if (sel) tr("大小 ${if (playlistSortAscending) "↑" else "↓"}", "Size ${if (playlistSortAscending) "↑" else "↓"}") else tr("大小", "Size")
+                else -> if (sel) tr("名称 ${if (playlistSortAscending) "↑" else "↓"}", "Name ${if (playlistSortAscending) "↑" else "↓"}") else tr("名称", "Name")
+            }
+            tv.text = baseLabel
             tv.typeface = if (sel) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
             tv.setTextColor(if (sel) Color.WHITE else 0x99FFFFFF.toInt())
             tv.background = if (sel) {
@@ -1602,56 +1754,178 @@ class PlayerActivity : AppCompatActivity() {
         speedScrim.visibility = View.GONE
         controlsRoot.visibility = View.GONE
 
-        applyPlaylistSortAndRefresh(scrollToCurrent = true)
+        val curIdx = currentPlaylistIndex()
+        syncPlaylistCountAndHeaderUi(curIdx)
+        if (curIdx >= 0) {
+            playlistAdapter.notifyItemChanged(curIdx, PAYLOAD_STATE_ONLY)
+            (playlistRv.layoutManager as? LinearLayoutManager)?.scrollToPositionWithOffset(curIdx, dp(64))
+        }
+
         playlistScrim.visibility = View.VISIBLE
         val w = (playlistPanel.layoutParams?.width ?: dp(320)).toFloat()
+        playlistPanel.animate().cancel()
         playlistPanel.translationX = w
         playlistPanel.animate()
             .translationX(0f)
-            .setDuration(190L)
+            .withLayer()
+            .setDuration(175L)
             .setInterpolator(DecelerateInterpolator())
             .start()
     }
 
     private fun closePlaylistDrawer(showControlsAfter: Boolean = false) {
         if (!::playlistScrim.isInitialized || playlistScrim.visibility != View.VISIBLE) return
+        playlistPanel.animate().cancel()
         playlistScrim.visibility = View.GONE
         if (showControlsAfter) {
             setControlsVisible(true)
         }
     }
 
+    private data class LoadedPlaylistResult(
+        val rawVideos: List<LocalVideoItem>,
+        val sortedVideos: List<LocalVideoItem>,
+        val indexMap: Map<String, Int>,
+        val reconciledCurrentPath: String?
+    )
+
+    private fun sortVideosList(
+        list: List<LocalVideoItem>,
+        mode: PlaylistSortMode,
+        ascending: Boolean
+    ): List<LocalVideoItem> {
+        if (list.size <= 1) return list
+        return when (mode) {
+            PlaylistSortMode.NEWEST -> if (ascending) list.sortedBy { it.lastModified } else list.sortedByDescending { it.lastModified }
+            PlaylistSortMode.LARGEST -> if (ascending) list.sortedBy { it.sizeBytes } else list.sortedByDescending { it.sizeBytes }
+            PlaylistSortMode.NAME -> list.sortedWith { a, b ->
+                val cmp = LocalVideoScanner.compareNaturalNames(a.name, b.name)
+                if (ascending) cmp else -cmp
+            }
+        }
+    }
+
+    private fun buildPathIndexMap(list: List<LocalVideoItem>): Map<String, Int> {
+        val map = HashMap<String, Int>((list.size * 4 / 3) + 4)
+        for (i in list.indices) {
+            map[list[i].file.absolutePath] = i
+        }
+        return map
+    }
+
     private fun loadPlaylistAsync(openWhenLoaded: Boolean = false) {
-        lifecycleScope.launch {
-            val scanned = withContext(Dispatchers.IO) {
-                when (playlistScopeMode) {
+        if (openWhenLoaded) {
+            pendingOpenDrawerWhenLoaded = true
+        }
+        if (loadPlaylistJob?.isActive == true) return
+
+        val sortSnap = playlistSortMode
+        val ascSnap = playlistSortAscending
+        val curPathSnap = currentLocalPath
+
+        loadPlaylistJob = lifecycleScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                val scanned = when (playlistScopeMode) {
                     PLAYLIST_MODE_FOLDER -> {
                         val folder = playlistFolderPath.takeIf { it.isNotBlank() }?.let { File(it) }
                         if (folder != null && folder.exists() && folder.isDirectory) {
-                            LocalVideoScanner.scanSingleFolder(
-                                folder = folder,
-                                context = this@PlayerActivity,
-                                durationFallback = sharedDurationCache
-                            )
+                            val ensureFile = curPathSnap.takeIf { it.isNotBlank() }?.let { File(it) }
+                            VideoLibraryStore.getCachedFolderVideos(this@PlayerActivity, folder, ensureFile)
+                                ?: LocalVideoScanner.scanSingleFolder(
+                                    folder = folder,
+                                    context = this@PlayerActivity,
+                                    durationFallback = VideoLibraryStore.sharedDurationCache
+                                )
                         } else {
-                            LocalVideoScanner.scanDownloadedVideos(sharedDurationCache)
+                            LocalVideoScanner.scanDownloadedVideos(VideoLibraryStore.sharedDurationCache)
                         }
                     }
                     PLAYLIST_MODE_ALL -> {
-                        LocalVideoScanner.scanAllDeviceVideos(
-                            context = this@PlayerActivity,
-                            includeHiddenAndNomedia = DownloadRepository.isScanHiddenDirsEnabled(),
-                            durationFallback = sharedDurationCache
-                        )
+                        val incHidden = DownloadRepository.isScanHiddenDirsEnabled()
+                        VideoLibraryStore.getCachedAllVideos(this@PlayerActivity, incHidden)
+                            ?: LocalVideoScanner.scanAllDeviceVideos(
+                                context = this@PlayerActivity,
+                                includeHiddenAndNomedia = incHidden,
+                                durationFallback = VideoLibraryStore.sharedDurationCache
+                            )
                     }
                     else -> {
-                        LocalVideoScanner.scanDownloadedVideos(sharedDurationCache)
+                        LocalVideoScanner.scanDownloadedVideos(VideoLibraryStore.sharedDurationCache)
                     }
                 }
+
+                // Reconcile /sdcard vs /storage/emulated/0 symlink once on IO if needed, never on UI thread
+                var reconciledPath: String? = null
+                if (curPathSnap.isNotBlank() && scanned.none { it.file.absolutePath == curPathSnap }) {
+                    val curCanon = try { File(curPathSnap).canonicalPath } catch (_: Exception) { curPathSnap }
+                    val matched = scanned.firstOrNull { item ->
+                        item.file.absolutePath == curCanon ||
+                            (try { item.file.canonicalPath } catch (_: Exception) { item.file.absolutePath }) == curCanon
+                    }
+                    if (matched != null) {
+                        reconciledPath = matched.file.absolutePath
+                    }
+                }
+
+                val sorted = sortVideosList(scanned, sortSnap, ascSnap)
+                val idxMap = buildPathIndexMap(sorted)
+                val effectivePath = reconciledPath ?: curPathSnap
+                val centerIdx = idxMap[effectivePath] ?: 0
+                val warmStart = (centerIdx - 5).coerceAtLeast(0)
+                val warmEnd = (centerIdx + 8).coerceAtMost(sorted.lastIndex)
+                if (sorted.isNotEmpty() && warmStart <= warmEnd) {
+                    for (i in warmStart..warmEnd) {
+                        val v = sorted[i]
+                        val p = v.file.absolutePath
+                        if (VideoLibraryStore.sharedThumbCache.get(p) != null) continue
+                        val cf = File(thumbDir, "th_${p.hashCode()}_${v.sizeBytes}.jpg")
+                        if (cf.exists()) {
+                            val bmp = BitmapFactory.decodeFile(cf.absolutePath)
+                            if (bmp != null) {
+                                bmp.prepareToDraw()
+                                VideoLibraryStore.sharedThumbCache.put(p, bmp)
+                            }
+                        }
+                    }
+                }
+
+                LoadedPlaylistResult(
+                    rawVideos = scanned,
+                    sortedVideos = sorted,
+                    indexMap = idxMap,
+                    reconciledCurrentPath = reconciledPath
+                )
             }
-            allLocalVideos = scanned
-            applyPlaylistSortAndRefresh(scrollToCurrent = false)
-            if (openWhenLoaded) {
+
+            if (result.reconciledCurrentPath != null && currentLocalPath == curPathSnap) {
+                currentLocalPath = result.reconciledCurrentPath
+                shuffleHistoryPaths.add(currentLocalPath)
+                if (navHistoryPaths.size == 1 && navHistoryPaths[0] == curPathSnap) {
+                    navHistoryPaths[0] = currentLocalPath
+                }
+            }
+            allLocalVideos = result.rawVideos
+            // If user didn't change sort while IO was running, use pre-sorted result directly
+            if (playlistSortMode == sortSnap && playlistSortAscending == ascSnap) {
+                playlistItems = result.sortedVideos
+                playlistIndexByPath = result.indexMap
+            } else {
+                val resorted = withContext(Dispatchers.Default) {
+                    val s = sortVideosList(result.rawVideos, playlistSortMode, playlistSortAscending)
+                    s to buildPathIndexMap(s)
+                }
+                playlistItems = resorted.first
+                playlistIndexByPath = resorted.second
+            }
+
+            syncSortTabsUi()
+            syncPlaylistCountAndHeaderUi()
+            playlistAdapter.notifyDataSetChanged()
+            schedulePrewarmPlaylistPool()
+
+            val shouldOpen = pendingOpenDrawerWhenLoaded
+            pendingOpenDrawerWhenLoaded = false
+            if (shouldOpen) {
                 if (allLocalVideos.isEmpty()) {
                     Toast.makeText(this@PlayerActivity, tr("当前列表暂无本地视频", "No local videos in current list"), Toast.LENGTH_SHORT).show()
                 } else {
@@ -1661,22 +1935,29 @@ class PlayerActivity : AppCompatActivity() {
         }
     }
 
-    private fun currentPlaylistIndex(): Int {
-        if (currentLocalPath.isBlank() || playlistItems.isEmpty()) return -1
-        return playlistItems.indexOfFirst { item ->
-            val p = try { item.file.canonicalPath } catch (_: Exception) { item.file.absolutePath }
-            p == currentLocalPath || item.file.absolutePath == resumeKey
-        }
+    private fun schedulePrewarmPlaylistPool() {
+        if (prewarmedDrawerPool || playlistItems.isEmpty()) return
+        prewarmedDrawerPool = true
+        mainHandler.postDelayed({
+            if (isFinishing || isDestroyed || !::playlistRv.isInitialized) return@postDelayed
+            val pool = playlistRv.recycledViewPool
+            pool.setMaxRecycledViews(0, 12)
+            val targetCount = minOf(8, playlistItems.size)
+            for (i in 0 until targetCount) {
+                if (pool.getRecycledViewCount(0) >= targetCount) break
+                val vh = playlistAdapter.createViewHolder(playlistRv, 0)
+                pool.putRecycledView(vh)
+            }
+        }, 320L)
     }
 
-    private fun applyPlaylistSortAndRefresh(scrollToCurrent: Boolean) {
-        playlistItems = when (playlistSortMode) {
-            PlaylistSortMode.NEWEST -> allLocalVideos.sortedByDescending { it.lastModified }
-            PlaylistSortMode.LARGEST -> allLocalVideos.sortedByDescending { it.sizeBytes }
-            PlaylistSortMode.NAME -> allLocalVideos.sortedBy { it.name.lowercase() }
-        }
-        syncSortTabsUi()
-        val curIdx = currentPlaylistIndex()
+    private fun currentPlaylistIndex(): Int {
+        if (currentLocalPath.isBlank() || playlistItems.isEmpty()) return -1
+        return playlistIndexByPath[currentLocalPath] ?: playlistIndexByPath[resumeKey] ?: -1
+    }
+
+    private fun syncPlaylistCountAndHeaderUi(knownCurIdx: Int? = null) {
+        val curIdx = knownCurIdx ?: currentPlaylistIndex()
         val total = playlistItems.size
         if (::btnPlaylist.isInitialized) {
             btnPlaylist.text = if (total > 0) tr("☰ 列表 ($total)", "☰ List ($total)") else tr("☰ 列表", "☰ List")
@@ -1695,9 +1976,25 @@ class PlayerActivity : AppCompatActivity() {
                 tr("播放列表 ($total)", "Playlist ($total)")
             }
         }
-        playlistAdapter.notifyDataSetChanged()
-        if (scrollToCurrent && curIdx >= 0 && ::playlistRv.isInitialized) {
-            playlistRv.post {
+    }
+
+    private fun resortPlaylistAsync(scrollToCurrent: Boolean) {
+        val rawSnap = allLocalVideos
+        if (rawSnap.isEmpty()) return
+        val sortSnap = playlistSortMode
+        val ascSnap = playlistSortAscending
+        sortPlaylistJob?.cancel()
+        sortPlaylistJob = lifecycleScope.launch {
+            val (sorted, idxMap) = withContext(Dispatchers.Default) {
+                val s = sortVideosList(rawSnap, sortSnap, ascSnap)
+                s to buildPathIndexMap(s)
+            }
+            playlistItems = sorted
+            playlistIndexByPath = idxMap
+            val curIdx = currentPlaylistIndex()
+            syncPlaylistCountAndHeaderUi(curIdx)
+            playlistAdapter.notifyDataSetChanged()
+            if (scrollToCurrent && curIdx >= 0 && ::playlistRv.isInitialized) {
                 (playlistRv.layoutManager as? LinearLayoutManager)?.scrollToPositionWithOffset(curIdx, dp(64))
             }
         }
@@ -1711,13 +2008,10 @@ class PlayerActivity : AppCompatActivity() {
         // In Shuffle mode, step back through actual watched history first if available!
         if (playLoopMode == PlayLoopMode.SHUFFLE_LOOP && navHistoryCursor > 0) {
             val targetPath = navHistoryPaths[navHistoryCursor - 1]
-            val found = playlistItems.firstOrNull { item ->
-                val canon = try { item.file.canonicalPath } catch (_: Exception) { item.file.absolutePath }
-                canon == targetPath
-            }
-            if (found != null) {
+            val foundIdx = playlistIndexByPath[targetPath] ?: -1
+            if (foundIdx in playlistItems.indices) {
                 navHistoryCursor--
-                switchToLocalVideo(found, prefixTag = tr("⏮ 上一部", "⏮ Prev"), recordHistory = false)
+                switchToLocalVideo(playlistItems[foundIdx], prefixTag = tr("⏮ 上一部", "⏮ Prev"), recordHistory = false)
                 return
             }
         }
@@ -1733,13 +2027,10 @@ class PlayerActivity : AppCompatActivity() {
         }
         if (manual && playLoopMode == PlayLoopMode.SHUFFLE_LOOP && navHistoryCursor in 0 until navHistoryPaths.lastIndex) {
             val forwardPath = navHistoryPaths[navHistoryCursor + 1]
-            val found = playlistItems.firstOrNull { item ->
-                val canon = try { item.file.canonicalPath } catch (_: Exception) { item.file.absolutePath }
-                canon == forwardPath
-            }
-            if (found != null) {
+            val foundIdx = playlistIndexByPath[forwardPath] ?: -1
+            if (foundIdx in playlistItems.indices) {
                 navHistoryCursor++
-                switchToLocalVideo(found, prefixTag = tr("随机下一部", "Shuffle Next"), recordHistory = false)
+                switchToLocalVideo(playlistItems[foundIdx], prefixTag = tr("随机下一部", "Shuffle Next"), recordHistory = false)
                 return
             }
         }
@@ -1749,8 +2040,8 @@ class PlayerActivity : AppCompatActivity() {
 
         if (playLoopMode == PlayLoopMode.SHUFFLE_LOOP && playlistItems.size > 1) {
             val unplayed = playlistItems.filter { item ->
-                val canon = try { item.file.canonicalPath } catch (_: Exception) { item.file.absolutePath }
-                canon != currentLocalPath && canon !in shuffleHistoryPaths
+                val p = item.file.absolutePath
+                p != currentLocalPath && p !in shuffleHistoryPaths
             }
             val pool = if (unplayed.isNotEmpty()) {
                 unplayed
@@ -1759,8 +2050,7 @@ class PlayerActivity : AppCompatActivity() {
                 shuffleHistoryPaths.clear()
                 if (currentLocalPath.isNotBlank()) shuffleHistoryPaths.add(currentLocalPath)
                 playlistItems.filter { item ->
-                    val canon = try { item.file.canonicalPath } catch (_: Exception) { item.file.absolutePath }
-                    canon != currentLocalPath
+                    item.file.absolutePath != currentLocalPath
                 }.ifEmpty { playlistItems }
             }
             nextItem = pool.random()
@@ -1784,8 +2074,10 @@ class PlayerActivity : AppCompatActivity() {
             saveCurrentResumePos()
         }
 
+        val prevIdx = currentPlaylistIndex()
         val path = item.file.absolutePath
-        currentLocalPath = try { item.file.canonicalPath } catch (_: Exception) { path }
+        currentLocalPath = path
+        currentLocalSizeBytes = item.sizeBytes
         shuffleHistoryPaths.add(currentLocalPath)
         if (recordHistory) {
             while (navHistoryPaths.size - 1 > navHistoryCursor && navHistoryPaths.isNotEmpty()) {
@@ -1804,6 +2096,10 @@ class PlayerActivity : AppCompatActivity() {
         isLocalFile = true
         autoRetriedOnce = false
         isLongPressSpeed = false
+        userOverrodeOrientation = false
+        probeLocalVideoIsLandscape(item.file)?.let { isLand ->
+            applyTargetVideoOrientation(isLand)
+        }
         syncSpeedBtnUi()
         btnErrorRetry.visibility = View.GONE
 
@@ -1845,7 +2141,14 @@ class PlayerActivity : AppCompatActivity() {
         val resumeNote = if (savedResumeMs > 5_000L) " (${StoragePaths.formatDurationSec(savedResumeMs / 1000L)})" else ""
         flashHud("$prefixTag：${item.name.take(18)}$spdNote$resumeNote")
 
-        applyPlaylistSortAndRefresh(scrollToCurrent = false)
+        val newIdx = currentPlaylistIndex()
+        syncPlaylistCountAndHeaderUi(newIdx)
+        if (prevIdx >= 0 && prevIdx in playlistItems.indices) {
+            playlistAdapter.notifyItemChanged(prevIdx, PAYLOAD_STATE_ONLY)
+        }
+        if (newIdx >= 0 && newIdx != prevIdx && newIdx in playlistItems.indices) {
+            playlistAdapter.notifyItemChanged(newIdx, PAYLOAD_STATE_ONLY)
+        }
         updatePlayPauseLabel()
         updateProgressUi()
     }
@@ -1866,20 +2169,39 @@ class PlayerActivity : AppCompatActivity() {
         override fun getItemCount(): Int = playlistItems.size
 
         override fun onBindViewHolder(holder: PlaylistVH, position: Int) {
-            holder.bind(playlistItems[position])
+            holder.bind(playlistItems[position], stateOnly = false)
+        }
+
+        override fun onBindViewHolder(holder: PlaylistVH, position: Int, payloads: MutableList<Any>) {
+            if (payloads.isNotEmpty() && payloads.all { it == PAYLOAD_STATE_ONLY }) {
+                holder.bind(playlistItems[position], stateOnly = true)
+            } else {
+                holder.bind(playlistItems[position], stateOnly = false)
+            }
+        }
+
+        override fun onViewRecycled(holder: PlaylistVH) {
+            holder.cancelThumbLoad()
+            super.onViewRecycled(holder)
         }
     }
 
     private inner class PlaylistVH(val row: LinearLayout) : RecyclerView.ViewHolder(row) {
+        private val activeRowBg = roundedStrokeBg("#2E18B368", "#18B368", 10f, dp(1))
+        private val idleRowBg = roundedBg("#14FFFFFF", 10f)
+        private val resBadgeBg = GradientDrawable().apply {
+            cornerRadius = dp(4).toFloat()
+        }
         private val ivThumb = ImageView(this@PlayerActivity).apply {
             scaleType = ImageView.ScaleType.CENTER_CROP
-            setBackgroundColor(Color.parseColor("#1D2228"))
+            setBackgroundColor(0xFF1D2228.toInt())
         }
         private val tvResBadge = TextView(this@PlayerActivity).apply {
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 8.8f)
             typeface = Typeface.DEFAULT_BOLD
             includeFontPadding = false
             setPadding(dp(4), dp(1), dp(4), dp(1))
+            background = resBadgeBg
             visibility = View.GONE
         }
         private val tvDurBadge = TextView(this@PlayerActivity).apply {
@@ -1894,7 +2216,7 @@ class PlayerActivity : AppCompatActivity() {
             visibility = View.GONE
         }
         private val watchedBarFill = View(this@PlayerActivity).apply {
-            setBackgroundColor(Color.parseColor("#22E58A"))
+            setBackgroundColor(0xFF22E58A.toInt())
         }
         private val tvTitleItem = TextView(this@PlayerActivity).apply {
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.2f)
@@ -1908,6 +2230,7 @@ class PlayerActivity : AppCompatActivity() {
             setPadding(0, dp(3), 0, 0)
         }
         private var boundPath: String = ""
+        private var thumbJob: Job? = null
 
         init {
             val thumbWrap = FrameLayout(this@PlayerActivity).apply {
@@ -1943,20 +2266,21 @@ class PlayerActivity : AppCompatActivity() {
             row.addView(col, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
         }
 
-        fun bind(item: LocalVideoItem) {
-            val path = item.file.absolutePath
-            val canon = try { item.file.canonicalPath } catch (_: Exception) { path }
-            boundPath = path
-            val isPlayingNow = isLocalFile && (canon == currentLocalPath || path == resumeKey)
+        fun cancelThumbLoad() {
+            thumbJob?.cancel()
+            thumbJob = null
+        }
 
-            row.background = if (isPlayingNow) {
-                roundedStrokeBg("#2E18B368", "#18B368", 10f, dp(1))
-            } else {
-                roundedBg("#14FFFFFF", 10f)
-            }
+        fun bind(item: LocalVideoItem, stateOnly: Boolean) {
+            val path = item.file.absolutePath
+            val samePath = (boundPath == path)
+            boundPath = path
+            val isPlayingNow = isLocalFile && (path == currentLocalPath || path == resumeKey)
+
+            row.background = if (isPlayingNow) activeRowBg else idleRowBg
 
             tvTitleItem.text = if (isPlayingNow) "▶ ${item.name}" else item.name
-            tvTitleItem.setTextColor(if (isPlayingNow) Color.parseColor("#22E58A") else Color.parseColor("#F2F4F7"))
+            tvTitleItem.setTextColor(if (isPlayingNow) 0xFF22E58A.toInt() else 0xFFF2F4F7.toInt())
             tvTitleItem.typeface = if (isPlayingNow) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
 
             val resumeMs = if (isPlayingNow) {
@@ -1973,18 +2297,14 @@ class PlayerActivity : AppCompatActivity() {
                 resumeMs > 5_000L -> tr("$sizeStr · 已看 ${StoragePaths.formatDurationSec(resumeMs / 1000L)}", "$sizeStr · Watched ${StoragePaths.formatDurationSec(resumeMs / 1000L)}")
                 else -> sizeStr
             }
-            tvSubItem.setTextColor(if (isPlayingNow) Color.parseColor("#8CE8BE") else Color.parseColor("#98A1AB"))
+            tvSubItem.setTextColor(if (isPlayingNow) 0xFF8CE8BE.toInt() else 0xFF98A1AB.toInt())
 
             val cachedMeta = DownloadRepository.getCachedVideoMeta(path, item.sizeBytes)
-            val bmp = sharedThumbCache.get(path)
-            val durMs = cachedMeta?.durationMs ?: sharedDurationCache[path] ?: item.durationMs
+            val hasFullMeta = cachedMeta != null && (cachedMeta.durationMs > 0L || cachedMeta.resolution.isNotBlank())
+            val durMs = cachedMeta?.durationMs?.takeIf { it > 0L }
+                ?: VideoLibraryStore.sharedDurationCache[path]
+                ?: item.durationMs
             val resLabel = cachedMeta?.resolution?.ifBlank { null } ?: item.resolution
-            if (bmp != null && cachedMeta != null) {
-                ivThumb.setImageBitmap(bmp)
-            } else {
-                if (bmp != null) ivThumb.setImageBitmap(bmp) else ivThumb.setImageDrawable(null)
-                loadDrawerThumbAsync(item)
-            }
 
             bindResolutionBadge(resLabel)
             bindDurationAndProgress(durMs, resumeMs)
@@ -1995,6 +2315,24 @@ class PlayerActivity : AppCompatActivity() {
                 }
                 closePlaylistDrawer(showControlsAfter = false)
             }
+
+            if (stateOnly && samePath) {
+                return
+            }
+
+            thumbJob?.cancel()
+            thumbJob = null
+            val bmp = VideoLibraryStore.sharedThumbCache.get(path)
+            if (bmp != null && hasFullMeta) {
+                ivThumb.setImageBitmap(bmp)
+            } else {
+                if (bmp != null) {
+                    ivThumb.setImageBitmap(bmp)
+                } else if (!samePath) {
+                    ivThumb.setImageDrawable(null)
+                }
+                thumbJob = loadDrawerThumbAsync(item)
+            }
         }
 
         private fun bindResolutionBadge(res: String) {
@@ -2004,20 +2342,14 @@ class PlayerActivity : AppCompatActivity() {
             }
             tvResBadge.text = res
             val strokePx = dp(1).coerceAtLeast(1)
-            when (res) {
-                "4K", "2K" -> {
-                    tvResBadge.setTextColor(Color.parseColor("#FFD166"))
-                    tvResBadge.background = roundedStrokeBg("#CC0D1117", "#55FFD166", 4f, strokePx)
-                }
-                "1080P" -> {
-                    tvResBadge.setTextColor(Color.parseColor("#38F29B"))
-                    tvResBadge.background = roundedStrokeBg("#CC0B1411", "#5022E58A", 4f, strokePx)
-                }
-                else -> {
-                    tvResBadge.setTextColor(Color.parseColor("#E6ECF2"))
-                    tvResBadge.background = roundedStrokeBg("#C80E1318", "#36FFFFFF", 4f, strokePx)
-                }
+            val (textColor, fillColor, strokeColor) = when (res) {
+                "4K", "2K" -> Triple(0xFFFFD166.toInt(), 0xCC0D1117.toInt(), 0x55FFD166)
+                "1080P" -> Triple(0xFF38F29B.toInt(), 0xCC0B1411.toInt(), 0x5022E58A)
+                else -> Triple(0xFFE6ECF2.toInt(), 0xC80E1318.toInt(), 0x36FFFFFF)
             }
+            tvResBadge.setTextColor(textColor)
+            resBadgeBg.setColor(fillColor)
+            resBadgeBg.setStroke(strokePx, strokeColor)
             tvResBadge.visibility = View.VISIBLE
         }
 
@@ -2028,8 +2360,12 @@ class PlayerActivity : AppCompatActivity() {
                 if (resumeMs > 5_000L) {
                     watchedBarTrack.visibility = View.VISIBLE
                     val ratio = (resumeMs.toFloat() / durMs.toFloat()).coerceIn(0.04f, 1.0f)
-                    (watchedBarFill.layoutParams as? FrameLayout.LayoutParams)?.width = (dp(84) * ratio).toInt()
-                    watchedBarFill.requestLayout()
+                    val targetW = (dp(84) * ratio).toInt()
+                    val lp = watchedBarFill.layoutParams as? FrameLayout.LayoutParams
+                    if (lp != null && lp.width != targetW) {
+                        lp.width = targetW
+                        watchedBarFill.requestLayout()
+                    }
                 } else {
                     watchedBarTrack.visibility = View.GONE
                 }
@@ -2039,66 +2375,89 @@ class PlayerActivity : AppCompatActivity() {
             }
         }
 
-        private fun loadDrawerThumbAsync(item: LocalVideoItem) {
+        private fun loadDrawerThumbAsync(item: LocalVideoItem): Job {
             val path = item.file.absolutePath
-            lifecycleScope.launch {
+            return lifecycleScope.launch {
                 val (bmp, durMs, resLabel) = withContext(Dispatchers.IO) {
-                    val thumbDir = File(cacheDir, "video_thumbs").apply { mkdirs() }
                     val cacheFile = File(thumbDir, "th_${path.hashCode()}_${item.sizeBytes}.jpg")
                     val cachedMeta = DownloadRepository.getCachedVideoMeta(path, item.sizeBytes)
-                    var dur = cachedMeta?.durationMs ?: sharedDurationCache[path] ?: -1L
-                    var res = cachedMeta?.resolution.orEmpty()
-                    var bitmap: Bitmap? = sharedThumbCache.get(path) ?: if (cacheFile.exists()) {
+                    val hasFullMeta = cachedMeta != null && (cachedMeta.durationMs > 0L || cachedMeta.resolution.isNotBlank())
+                    var dur = cachedMeta?.durationMs?.takeIf { it > 0L }
+                        ?: VideoLibraryStore.sharedDurationCache[path]
+                        ?: item.durationMs
+                    var res = cachedMeta?.resolution.orEmpty().ifBlank { item.resolution }
+                    var probedLand: Boolean? = cachedMeta?.isLandscape
+                    var bitmap: Bitmap? = VideoLibraryStore.sharedThumbCache.get(path) ?: if (cacheFile.exists()) {
                         BitmapFactory.decodeFile(cacheFile.absolutePath)
                     } else null
 
-                    if (bitmap == null || cachedMeta == null) {
+                    if (bitmap == null || (dur <= 0L && !hasFullMeta)) {
                         thumbDecodeSemaphore.withPermit {
                             val mmr = MediaMetadataRetriever()
                             try {
                                 mmr.setDataSource(path)
-                                dur = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
+                                if (dur <= 0L) {
+                                    dur = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
+                                }
                                 var vw = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: 0
                                 var vh = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 0
+                                val vrot = mmr.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull() ?: 0
+                                val rotNorm = ((vrot % 360) + 360) % 360
+                                val swapAxes = (rotNorm == 90 || rotNorm == 270)
                                 if (bitmap == null || vw <= 0 || vh <= 0) {
                                     val frameAt = if (dur > 20_000L) 10_000_000L else 1_000_000L
-                                    val raw = mmr.getFrameAtTime(frameAt, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
-                                    if (raw != null) {
-                                        if (vw <= 0 || vh <= 0) {
+                                    val dispW0 = if (swapAxes) vh else vw
+                                    val dispH0 = if (swapAxes) vw else vh
+                                    val targetW = 320
+                                    val targetH = if (dispW0 > 0 && dispH0 > 0) {
+                                        ((dispH0.toFloat() / dispW0) * targetW).toInt().coerceAtLeast(180)
+                                    } else 180
+                                    val scaled = if (dispW0 > 0 && dispH0 > 0) {
+                                        mmr.getScaledFrameAtTime(frameAt, MediaMetadataRetriever.OPTION_CLOSEST_SYNC, targetW, targetH)
+                                    } else {
+                                        val raw = mmr.getFrameAtTime(frameAt, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                                        if (raw != null) {
                                             vw = raw.width
                                             vh = raw.height
-                                        }
-                                        if (bitmap == null) {
-                                            val targetW = 320
-                                            val targetH = ((raw.height.toFloat() / raw.width.coerceAtLeast(1)) * targetW).toInt().coerceAtLeast(180)
-                                            bitmap = Bitmap.createScaledBitmap(raw, targetW, targetH, true)
-                                            if (bitmap != raw) raw.recycle()
-                                            FileOutputStream(cacheFile).use { fos ->
-                                                bitmap?.compress(Bitmap.CompressFormat.JPEG, 78, fos)
-                                            }
-                                        } else {
-                                            raw.recycle()
+                                            val h2 = ((vh.toFloat() / vw.coerceAtLeast(1)) * targetW).toInt().coerceAtLeast(180)
+                                            val s = Bitmap.createScaledBitmap(raw, targetW, h2, true)
+                                            if (s !== raw) raw.recycle()
+                                            s
+                                        } else null
+                                    }
+                                    if (scaled != null && bitmap == null) {
+                                        bitmap = scaled
+                                        FileOutputStream(cacheFile).use { fos ->
+                                            scaled.compress(Bitmap.CompressFormat.JPEG, 78, fos)
                                         }
                                     }
                                 }
-                                res = StoragePaths.resolutionLabelOf(vw, vh)
-                                    .ifBlank { StoragePaths.guessResolutionFromName(item.name) }
-                                DownloadRepository.putCachedVideoMeta(path, item.sizeBytes, dur.coerceAtLeast(0L), res)
-                            } catch (_: Exception) {
-                                if (res.isBlank()) {
-                                    res = StoragePaths.guessResolutionFromName(item.name)
+                                val dispW = if (swapAxes) vh else vw
+                                val dispH = if (swapAxes) vw else vh
+                                if (dispW > 0 && dispH > 0) {
+                                    probedLand = dispW > dispH
                                 }
+                                val computedRes = StoragePaths.resolutionLabelOf(vw, vh)
+                                if (computedRes.isNotBlank()) {
+                                    res = computedRes
+                                }
+                            } catch (_: Exception) {
                             } finally {
                                 try { mmr.release() } catch (_: Exception) {}
                             }
                         }
                     }
+                    if (res.isBlank()) {
+                        res = StoragePaths.guessResolutionFromName(item.name)
+                    }
+                    bitmap?.prepareToDraw()
+                    DownloadRepository.putCachedVideoMeta(path, item.sizeBytes, dur.coerceAtLeast(0L), res, probedLand)
                     Triple(bitmap, dur, res)
                 }
 
-                if (bmp != null) sharedThumbCache.put(path, bmp)
+                if (bmp != null) VideoLibraryStore.sharedThumbCache.put(path, bmp)
                 if (durMs > 0L) {
-                    sharedDurationCache[path] = durMs
+                    VideoLibraryStore.sharedDurationCache[path] = durMs
                     item.durationMs = durMs
                 }
                 if (resLabel.isNotBlank()) {
@@ -2354,11 +2713,7 @@ class PlayerActivity : AppCompatActivity() {
         const val PLAYLIST_MODE_DOWNLOADED = "downloaded"
         const val PLAYLIST_MODE_FOLDER = "folder"
         const val PLAYLIST_MODE_ALL = "all"
-
-        private val sharedThumbCache = object : LruCache<String, Bitmap>(16 * 1024) {
-            override fun sizeOf(key: String, value: Bitmap): Int = value.byteCount / 1024
-        }
-        private val sharedDurationCache = HashMap<String, Long>()
+        private const val PAYLOAD_STATE_ONLY = "state_only"
 
         fun launchOnline(
             context: Context,
