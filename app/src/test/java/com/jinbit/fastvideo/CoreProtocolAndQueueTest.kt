@@ -7,6 +7,7 @@ import com.jinbit.fastvideo.net.AppUpdater
 import com.jinbit.fastvideo.net.MpegTsSanitizer
 import com.jinbit.fastvideo.sniffer.AdBlocker
 import com.jinbit.fastvideo.sniffer.HlsSniffer
+import com.jinbit.fastvideo.sniffer.MediaRequestPolicy
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -354,5 +355,102 @@ class CoreProtocolAndQueueTest {
         assertTrue(adJsRegex.containsMatchIn("https://track.jads.co/click?spot_id=99"))
         assertTrue(adJsRegex.containsMatchIn("https://example.com/api/cams?iframeId=42"))
         assertFalse(adJsRegex.containsMatchIn("https://surrit.com/vod/1080p/playlist.m3u8"))
+    }
+
+    @Test
+    fun mediaRequestPolicy_respectsNoReferrerWireHeadersAndBuildsFallbacks() {
+        // 1. Cross-origin iframe with <meta name="referrer" content="no-referrer">:
+        //    Chromium sends Origin without Referer. Primary candidate MUST NOT inject Referer!
+        val wireNoReferer = mapOf(
+            "User-Agent" to "TestUA/1.0",
+            "Origin" to "https://player-frame.example.cn",
+            "Accept" to "*/*"
+        )
+        val candidatesFromWire = MediaRequestPolicy.buildHeaderCandidates(
+            pageUrl = "https://portal.example.me/vodplay/100-1-1/",
+            reqHeaders = wireNoReferer,
+            mediaCookie = null
+        )
+        assertEquals(3, candidatesFromWire.size)
+        assertNull("Primary candidate must honor no-referrer policy", candidatesFromWire[0]["Referer"])
+        assertEquals("https://player-frame.example.cn", candidatesFromWire[0]["Origin"])
+        // Fallback #1: pure bare UA (no Referer, no Origin)
+        assertNull(candidatesFromWire[1]["Referer"])
+        assertNull(candidatesFromWire[1]["Origin"])
+        // Fallback #2: page Referer in case native WebView omitted Referer on a referer-whitelist CDN
+        assertEquals("https://portal.example.me/vodplay/100-1-1/", candidatesFromWire[2]["Referer"])
+        assertEquals("https://portal.example.me", candidatesFromWire[2]["Origin"])
+
+        // 2. Wire request with explicit Referer (standard referer-protected stream)
+        val wireWithReferer = mapOf(
+            "User-Agent" to "TestUA/1.0",
+            "Referer" to "https://player.example.com/embed/42"
+        )
+        val refCandidates = MediaRequestPolicy.buildHeaderCandidates(
+            pageUrl = "https://portal.example.com/watch/42",
+            reqHeaders = wireWithReferer,
+            mediaCookie = "sid=abc"
+        )
+        assertEquals("https://player.example.com/embed/42", refCandidates[0]["Referer"])
+        assertEquals("https://player.example.com", refCandidates[0]["Origin"])
+        assertEquals("sid=abc", refCandidates[0]["Cookie"])
+        assertNull("Second candidate must provide bare no-referer fallback", refCandidates[1]["Referer"])
+
+        // 3. JS hook detection (reqHeaders == null): tries pageUrl Referer first, then bare no-referer fallback
+        val jsCandidates = MediaRequestPolicy.buildHeaderCandidates(
+            pageUrl = "https://portal.example.me/vodplay/100-1-1/",
+            reqHeaders = null,
+            mediaCookie = null
+        )
+        assertEquals(2, jsCandidates.size)
+        assertEquals("https://portal.example.me/vodplay/100-1-1/", jsCandidates[0]["Referer"])
+        assertNull(jsCandidates[1]["Referer"])
+        assertNull(jsCandidates[1]["Origin"])
+    }
+
+    @Test
+    fun mediaRequestPolicy_classifiesHlsProxyExtensionlessVideoAndSkipsIframeHtmlWrappers() {
+        // Iframe HTML wrapper whose query string embeds an .m3u8 URL must NOT be probed as HLS itself
+        assertEquals(
+            MediaRequestPolicy.CandidateKind.NONE,
+            MediaRequestPolicy.classifyRequest(
+                "https://player.example.cn/?url=https%3A%2F%2Fcdn.example.com%2Fvod%2Findex.m3u8",
+                mapOf("Sec-Fetch-Dest" to "iframe", "Accept" to "text/html")
+            )
+        )
+        // XHR HLS proxy inside iframe (Sec-Fetch-Dest: empty) MUST be classified as HLS
+        assertEquals(
+            MediaRequestPolicy.CandidateKind.HLS,
+            MediaRequestPolicy.classifyRequest(
+                "https://player.example.cn/api.php?action=ad_filter_proxy&video_url=https%3A%2F%2Fcdn.example.com%2Findex.m3u8",
+                mapOf("Sec-Fetch-Dest" to "empty", "Accept" to "*/*")
+            )
+        )
+        // Extensionless <video> element stream via Sec-Fetch-Dest: video
+        assertEquals(
+            MediaRequestPolicy.CandidateKind.HINTED_MEDIA,
+            MediaRequestPolicy.classifyRequest(
+                "https://cdn.example.com/v2/play/stream998877?token=xyz",
+                mapOf("Sec-Fetch-Dest" to "video", "Range" to "bytes=0-")
+            )
+        )
+        // Individual TS/M4S segments must never trigger candidate probes
+        assertEquals(
+            MediaRequestPolicy.CandidateKind.NONE,
+            MediaRequestPolicy.classifyRequest(
+                "https://cdn.example.com/splitOut/index0.ts?auth_key=123",
+                mapOf("Sec-Fetch-Dest" to "empty")
+            )
+        )
+
+        // Binary video container magic signature verification
+        val mp4Ftyp = byteArrayOf(0, 0, 0, 24, 'f'.code.toByte(), 't'.code.toByte(), 'y'.code.toByte(), 'p'.code.toByte())
+        val webmEbml = byteArrayOf(0x1A, 0x45, 0xDF.toByte(), 0xA3.toByte(), 0, 0, 0, 0)
+        val flvHdr = byteArrayOf('F'.code.toByte(), 'L'.code.toByte(), 'V'.code.toByte(), 0x01)
+        val htmlErr = "<!DOCTYPE html><html>403</html>".toByteArray()
+        assertTrue(MediaRequestPolicy.hasVideoContainerSignature(mp4Ftyp, mp4Ftyp.size))
+        assertTrue(MediaRequestPolicy.hasVideoContainerSignature(webmEbml, webmEbml.size))
+        assertTrue(MediaRequestPolicy.hasVideoContainerSignature(flvHdr, flvHdr.size))
+        assertFalse(MediaRequestPolicy.hasVideoContainerSignature(htmlErr, htmlErr.size))
     }
 }

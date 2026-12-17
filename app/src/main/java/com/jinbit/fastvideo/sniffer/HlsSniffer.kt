@@ -102,7 +102,7 @@ class HlsSniffer(
         if (!seenCctvPids.add(cleanPid)) return
 
         val effPageUrl = pageUrl.ifBlank { activePageUrl }
-        val headers = buildMediaHeaders("https://vdn.apps.cntv.cn/", effPageUrl, null)
+        val headers = buildMediaHeaderCandidates("https://vdn.apps.cntv.cn/", effPageUrl, null).first()
         scope.launch {
             try {
                 resolveCctvVideoInfo(cleanPid, effPageUrl, cleanWebTitle(pageTitle), headers)
@@ -119,29 +119,18 @@ class HlsSniffer(
         requestHeaders: Map<String, String>?
     ) {
         if (candidateUrl.isBlank() || AdBlocker.isAdUrl(candidateUrl)) return
-        val lower = candidateUrl.lowercase()
+        val kind = MediaRequestPolicy.classifyRequest(candidateUrl, requestHeaders)
+        if (kind == MediaRequestPolicy.CandidateKind.NONE) return
 
-        // 1. Intercept CCTV getHttpVideoInfo.do?pid=<32hex> directly!
-        if (lower.contains("gethttpvideoinfo.do")) {
-            val pid = CCTV_PID_QUERY_REGEX.find(candidateUrl)?.groupValues?.get(1)
+        if (kind == MediaRequestPolicy.CandidateKind.CCTV) {
+            val pid = if (candidateUrl.contains("gethttpvideoinfo.do", ignoreCase = true)) {
+                CCTV_PID_QUERY_REGEX.find(candidateUrl)?.groupValues?.get(1)
+            } else {
+                MediaRequestPolicy.extractCctvScrambledPid(candidateUrl)
+            }
             if (!pid.isNullOrBlank()) {
                 inspectCctvPid(pid, pageUrl, pageTitle)
             }
-            return
-        }
-
-        // 2. Intercept CCTV scrambled HLS (/asp/h5e/hls/, /asp/enc/hls/, /asp/enc2/hls/, /asp/hlsaudio/) -> convert to clean unencrypted PID!
-        val cctvGuidMatch = CCTV_SCRAMBLED_PATH_REGEX.find(candidateUrl)
-        if (cctvGuidMatch != null) {
-            inspectCctvPid(cctvGuidMatch.groupValues[1], pageUrl, pageTitle)
-            return
-        }
-
-        val isM3u8 = lower.contains(".m3u8")
-        val isDirectVideo = !isM3u8 && DIRECT_VIDEO_REGEX.containsMatchIn(lower)
-        if (!isM3u8 && !isDirectVideo) return
-
-        if (lower.contains("/preview.mp4") || (lower.contains("preview") && lower.endsWith(".mp4") && lower.contains("thumb"))) {
             return
         }
 
@@ -152,14 +141,25 @@ class HlsSniffer(
         val initialTitle = cleanWebTitle(pageTitle).ifBlank { activePageTitle }
 
         scope.launch {
+            var shouldUnmarkSeen = false
             try {
-                val headers = buildMediaHeaders(canonical, effPageUrl, requestHeaders)
-                if (isM3u8) {
-                    parseHlsUrl(canonical, effPageUrl, initialTitle, headers)
-                } else {
-                    parseDirectVideoUrl(canonical, effPageUrl, initialTitle, headers)
+                val headerCandidates = buildMediaHeaderCandidates(canonical, effPageUrl, requestHeaders)
+                val ok = when (kind) {
+                    MediaRequestPolicy.CandidateKind.HLS ->
+                        probeAndParseHlsUrl(canonical, effPageUrl, initialTitle, headerCandidates)
+                    MediaRequestPolicy.CandidateKind.DIRECT_VIDEO ->
+                        probeAndParseDirectMediaUrl(canonical, effPageUrl, initialTitle, headerCandidates, requireVerifiedSignature = false)
+                    MediaRequestPolicy.CandidateKind.HINTED_MEDIA ->
+                        probeAndParseDirectMediaUrl(canonical, effPageUrl, initialTitle, headerCandidates, requireVerifiedSignature = true)
+                    else -> true
+                }
+                if (!ok) {
+                    shouldUnmarkSeen = true
                 }
             } catch (_: Exception) {
+                shouldUnmarkSeen = true
+            }
+            if (shouldUnmarkSeen) {
                 seenUrls.remove(canonical)
             }
         }
@@ -248,13 +248,33 @@ class HlsSniffer(
         notifyChanged(group)
     }
 
-    private suspend fun parseHlsUrl(
+    private suspend fun probeAndParseHlsUrl(
         url: String,
+        pageUrl: String,
+        initialTitle: String,
+        headerCandidates: List<Map<String, String>>
+    ): Boolean {
+        var sawHttpSuccess = false
+        for (headers in headerCandidates) {
+            val (code, text) = fetchTextWithStatus(url, headers)
+            if (code in 200..299 && text != null) {
+                sawHttpSuccess = true
+                if (text.contains("#EXTM3U")) {
+                    parseHlsPlaylistText(url, text, pageUrl, initialTitle, headers)
+                    return true
+                }
+            }
+        }
+        return sawHttpSuccess
+    }
+
+    private suspend fun parseHlsPlaylistText(
+        url: String,
+        text: String,
         pageUrl: String,
         initialTitle: String,
         headers: Map<String, String>
     ) {
-        val text = fetchText(url, headers) ?: return
         if (!text.contains("#EXTM3U")) return
 
         if (text.contains("#EXT-X-STREAM-INF")) {
@@ -329,33 +349,60 @@ class HlsSniffer(
         }
     }
 
-    private fun parseDirectVideoUrl(
+    private suspend fun probeAndParseDirectMediaUrl(
         url: String,
         pageUrl: String,
         initialTitle: String,
-        headers: Map<String, String>
-    ) {
-        val (len, probedDurSec) = probeDirectMp4Info(url, headers)
-        if (len in 1..600_000L) return
-        if (DownloadRepository.isShortClipFilterEnabled() &&
-            (probedDurSec in 1L..15L || (probedDurSec <= 0L && len in 1L until (2L * 1024L * 1024L))) &&
-            hasFeatureVideo()
-        ) {
-            return
-        }
+        headerCandidates: List<Map<String, String>>,
+        requireVerifiedSignature: Boolean
+    ): Boolean {
+        var sawHttpSuccess = false
+        for (headers in headerCandidates) {
+            val probe = probeDirectMediaOnce(url, headers) ?: continue
+            if (!probe.httpOk) continue
+            sawHttpSuccess = true
 
-        val h = inferHeightFromUrl(url)
-        val label = if (h > 0) "${h}P" else tr("MP4 直链", "Direct MP4")
-        val variant = MediaVariant(
-            label = label,
-            height = if (h > 0) h else 720,
-            bandwidth = if (probedDurSec > 0L && len > 0L) (len * 8L) / probedDurSec else 0L,
-            estimatedBytes = len,
-            url = url,
-            isHls = false
-        )
-        val title = initialTitle.ifBlank { activePageTitle }.ifBlank { guessTitleFromUrl(url) }
-        addVariantToMatchingGroupOrCreate(pageUrl, title, probedDurSec, variant, headers)
+            if (probe.looksLikeHls) {
+                val fullPlaylist = if (probe.isCompleteBody) {
+                    String(probe.prefixBytes, 0, probe.prefixLen, Charsets.UTF_8)
+                } else {
+                    fetchText(url, headers)
+                }
+                if (!fullPlaylist.isNullOrBlank() && fullPlaylist.contains("#EXTM3U")) {
+                    parseHlsPlaylistText(url, fullPlaylist, pageUrl, initialTitle, headers)
+                    return true
+                }
+                continue
+            }
+
+            if (probe.isTextErrorPayload) continue
+            if (requireVerifiedSignature && !probe.isVerifiedVideo) continue
+
+            val len = if (probe.totalLen > 0L) probe.totalLen else fetchContentLength(url, headers)
+            val probedDurSec = probe.durationSec
+            if (len in 1..600_000L) return true
+            if (DownloadRepository.isShortClipFilterEnabled() &&
+                (probedDurSec in 1L..15L || (probedDurSec <= 0L && len in 1L until (2L * 1024L * 1024L))) &&
+                hasFeatureVideo()
+            ) {
+                return true
+            }
+
+            val h = inferHeightFromUrl(url)
+            val label = if (h > 0) "${h}P" else tr("MP4 直链", "Direct MP4")
+            val variant = MediaVariant(
+                label = label,
+                height = if (h > 0) h else 720,
+                bandwidth = if (probedDurSec > 0L && len > 0L) (len * 8L) / probedDurSec else 0L,
+                estimatedBytes = len,
+                url = url,
+                isHls = false
+            )
+            val title = initialTitle.ifBlank { activePageTitle }.ifBlank { guessTitleFromUrl(url) }
+            addVariantToMatchingGroupOrCreate(pageUrl, title, probedDurSec, variant, headers)
+            return true
+        }
+        return sawHttpSuccess
     }
 
     private fun hasFeatureVideo(): Boolean = synchronized(groups) {
@@ -583,57 +630,100 @@ class HlsSniffer(
         )
     }
 
-    private fun fetchText(url: String, headers: Map<String, String>): String? {
-        val reqBuilder = Request.Builder().url(url).get()
-        HttpClients.applyHeaders(reqBuilder, headers, url)
-        HttpClients.shared.newCall(reqBuilder.build()).execute().use { resp ->
-            if (!resp.isSuccessful) return null
-            return resp.body?.string()
+    private fun fetchText(url: String, headers: Map<String, String>): String? =
+        fetchTextWithStatus(url, headers).second
+
+    private fun fetchTextWithStatus(url: String, headers: Map<String, String>): Pair<Int, String?> {
+        return try {
+            val reqBuilder = Request.Builder().url(url).get()
+            HttpClients.applyHeaders(reqBuilder, headers, url)
+            HttpClients.shared.newCall(reqBuilder.build()).execute().use { resp ->
+                val code = resp.code
+                if (!resp.isSuccessful) return code to null
+                code to resp.body?.string()
+            }
+        } catch (_: Exception) {
+            -1 to null
         }
     }
 
+    private class DirectMediaProbeResult(
+        val httpOk: Boolean,
+        val totalLen: Long,
+        val durationSec: Long,
+        val prefixBytes: ByteArray,
+        val prefixLen: Int,
+        val isCompleteBody: Boolean,
+        val looksLikeHls: Boolean,
+        val isTextErrorPayload: Boolean,
+        val isVerifiedVideo: Boolean
+    )
+
     /**
-     * Fetches total byte length AND attempts to parse ISO-BMFF `moov/mvhd` duration from the first 64 KB
-     * in a single lightweight Range request (with HEAD fallback).
+     * Fetches total byte length, inspects leading 64 KB for HLS / container magic / WAF HTML,
+     * and parses ISO-BMFF `moov/mvhd` duration in a single lightweight Range request.
      */
-    private fun probeDirectMp4Info(url: String, headers: Map<String, String>): Pair<Long, Long> {
-        var totalLen = 0L
-        var durationSec = 0L
-        try {
+    private fun probeDirectMediaOnce(url: String, headers: Map<String, String>): DirectMediaProbeResult? {
+        return try {
             val rangeReq = Request.Builder().url(url).get()
             HttpClients.applyHeaders(rangeReq, headers, url)
             rangeReq.header("Range", "bytes=0-65535")
             HttpClients.shared.newCall(rangeReq.build()).execute().use { resp ->
-                if (resp.isSuccessful || resp.code == 206) {
-                    val cr = resp.header("Content-Range")
-                    val crTotal = cr?.substringAfter('/', "")?.trim()?.toLongOrNull() ?: -1L
-                    val cl = resp.header("Content-Length")?.trim()?.toLongOrNull() ?: -1L
-                    totalLen = when {
-                        crTotal > 0L -> crTotal
-                        resp.code == 200 && cl > 0L -> cl
-                        else -> 0L
-                    }
-                    val ins = resp.body?.byteStream()
-                    if (ins != null) {
-                        val buf = ByteArray(65536)
-                        var readTotal = 0
-                        while (readTotal < buf.size) {
-                            val r = ins.read(buf, readTotal, buf.size - readTotal)
-                            if (r <= 0) break
-                            readTotal += r
-                        }
-                        if (readTotal >= 32) {
-                            durationSec = parseMp4MvhdDurationSec(buf, readTotal)
-                        }
+                val ok = resp.isSuccessful || resp.code == 206
+                if (!ok) {
+                    return DirectMediaProbeResult(false, 0L, 0L, ByteArray(0), 0, false, false, false, false)
+                }
+                val contentType = resp.header("Content-Type")?.lowercase().orEmpty()
+                val cr = resp.header("Content-Range")
+                val crTotal = cr?.substringAfter('/', "")?.trim()?.toLongOrNull() ?: -1L
+                val cl = resp.header("Content-Length")?.trim()?.toLongOrNull() ?: -1L
+                val totalLen = when {
+                    crTotal > 0L -> crTotal
+                    resp.code == 200 && cl > 0L -> cl
+                    else -> 0L
+                }
+                val buf = ByteArray(65536)
+                var readTotal = 0
+                val ins = resp.body?.byteStream()
+                if (ins != null) {
+                    while (readTotal < buf.size) {
+                        val r = ins.read(buf, readTotal, buf.size - readTotal)
+                        if (r <= 0) break
+                        readTotal += r
                     }
                 }
+                val headSnippet = if (readTotal >= 7) {
+                    String(buf, 0, minOf(readTotal, 256), Charsets.UTF_8).trimStart()
+                } else ""
+                val looksLikeHls = headSnippet.startsWith("#EXTM3U") ||
+                    (contentType.contains("mpegurl") && headSnippet.contains("#EXT"))
+                val hasContainerSig = MediaRequestPolicy.hasVideoContainerSignature(buf, readTotal)
+                val isTextError = !hasContainerSig && (
+                    contentType.startsWith("text/html") ||
+                        contentType.startsWith("application/json") ||
+                        headSnippet.startsWith("<!DOCTYPE", ignoreCase = true) ||
+                        headSnippet.startsWith("<html", ignoreCase = true)
+                    )
+                val isVerifiedVideo = contentType.startsWith("video/") || hasContainerSig
+                val durationSec = if (!looksLikeHls && readTotal >= 32) {
+                    parseMp4MvhdDurationSec(buf, readTotal)
+                } else 0L
+                val isCompleteBody = resp.code == 200 && readTotal < buf.size && (cl <= 0L || readTotal.toLong() == cl)
+                DirectMediaProbeResult(
+                    httpOk = true,
+                    totalLen = totalLen,
+                    durationSec = durationSec,
+                    prefixBytes = buf,
+                    prefixLen = readTotal,
+                    isCompleteBody = isCompleteBody,
+                    looksLikeHls = looksLikeHls,
+                    isTextErrorPayload = isTextError,
+                    isVerifiedVideo = isVerifiedVideo
+                )
             }
         } catch (_: Exception) {
+            null
         }
-        if (totalLen <= 0L) {
-            totalLen = fetchContentLength(url, headers)
-        }
-        return totalLen to durationSec
     }
 
     private fun parseMp4MvhdDurationSec(buf: ByteArray, limit: Int): Long {
@@ -726,46 +816,29 @@ class HlsSniffer(
         }
     }
 
-    private fun buildMediaHeaders(
+    private fun buildMediaHeaderCandidates(
         mediaUrl: String,
         pageUrl: String,
         reqHeaders: Map<String, String>?
-    ): Map<String, String> {
-        val map = LinkedHashMap<String, String>()
-        val ua = reqHeaders?.entries?.firstOrNull { it.key.equals("User-Agent", true) }?.value
-            ?: HttpClients.DEFAULT_UA
-        map["User-Agent"] = ua
-
-        val ref = reqHeaders?.entries?.firstOrNull { it.key.equals("Referer", true) }?.value
-            ?.takeIf { it.isNotBlank() }
-            ?: pageUrl
-        if (ref.isNotBlank()) {
-            map["Referer"] = ref
-            try {
-                val u = Uri.parse(ref)
-                if (!u.scheme.isNullOrBlank() && !u.host.isNullOrBlank()) {
-                    map["Origin"] = "${u.scheme}://${u.host}"
-                }
-            } catch (_: Exception) {
-            }
-        }
-
-        try {
-            val cm = CookieManager.getInstance()
-            val mediaCookie = cm.getCookie(mediaUrl)
-            val pageCookie = if (pageUrl.isNotBlank()) cm.getCookie(pageUrl) else null
-            val chosenCookie = mediaCookie?.takeIf { it.isNotBlank() } ?: pageCookie
-            if (!chosenCookie.isNullOrBlank()) {
-                map["Cookie"] = chosenCookie
-            }
+    ): List<Map<String, String>> {
+        val mediaCookie = try {
+            CookieManager.getInstance().getCookie(mediaUrl)?.takeIf { it.isNotBlank() }
         } catch (_: Exception) {
+            null
         }
-        return map
+        return MediaRequestPolicy.buildHeaderCandidates(
+            pageUrl = pageUrl,
+            reqHeaders = reqHeaders,
+            mediaCookie = mediaCookie
+        )
     }
 
     private fun cleanWebTitle(raw: String?): String {
         if (raw.isNullOrBlank()) return ""
-        return raw.replace(WEB_TITLE_SUFFIX_REGEX, "").trim()
+        return raw
+            .replace(WEB_TITLE_PREFIX_REGEX, "")
+            .replace(WEB_TITLE_SUFFIX_REGEX, "")
+            .trim()
     }
 
     private fun guessTitleFromUrl(url: String): String {
@@ -784,8 +857,6 @@ class HlsSniffer(
     companion object {
         private val HEX32_REGEX = Regex("^[0-9a-f]{32}$")
         private val CCTV_PID_QUERY_REGEX = Regex("[?&]pid=([0-9a-fA-F]{32})")
-        private val CCTV_SCRAMBLED_PATH_REGEX = Regex("/asp/(?:h5e|enc|enc2|hlsaudio|hls)/(?:hls/)?(?:main|\\d+)/[^?#]*/([0-9a-fA-F]{32})/")
-        private val DIRECT_VIDEO_REGEX = Regex("\\.(mp4|mkv|webm|mov)(\\?.*)?$")
         private val CCTV_HLS_SUBPATH_REGEX = Regex("/asp/hls/main/([^?]+?)/main\\.m3u8")
         private val AUDIO_PLAYLIST_URL_REGEX = Regex("/(mp4a|audio|aac|opus|ac3|ec3)/|[_\\-]audio\\.m3u8$", RegexOption.IGNORE_CASE)
         private val AUDIO_SEGMENT_EXT_REGEX = Regex("\\.(m4a|aac|mp3|opus|ac3|ec3|cmfa)(\\?|$)", RegexOption.IGNORE_CASE)
@@ -803,8 +874,9 @@ class HlsSniffer(
         private val ATTR_AUDIO_REGEX = Regex("AUDIO=\"([^\"]+)\"")
         private val VIDEO_CODECS_REGEX = Regex("avc1|hev1|hvc1|vp09|vp8|av01|mp4v", RegexOption.IGNORE_CASE)
         private val AUDIO_CODECS_REGEX = Regex("mp4a|ac-3|ec-3|opus", RegexOption.IGNORE_CASE)
+        private val WEB_TITLE_PREFIX_REGEX = Regex("^(?:正在播放|在线播放)\\s*[:：]?\\s*")
         private val WEB_TITLE_SUFFIX_REGEX = Regex(
-            "\\s*[_\\-|–—]\\s*([A-Za-z0-9-]+\\.(ws|tv|com|net|org|me|cc)|央视网|CCTV节目官网|哔哩哔哩|bilibili|YouTube|在线观看|在线播放|高清|免费).*$",
+            "\\s*[_\\-|–—]\\s*([A-Za-z0-9-]+\\.(ws|tv|com|net|org|me|cc)|[^\\s_\\-|–—]{1,12}(?:影院|影视)|央视网|CCTV节目官网|哔哩哔哩|bilibili|YouTube|在线观看|在线播放|高清|免费).*$",
             RegexOption.IGNORE_CASE
         )
         private val URL_HEIGHT_REGEX = Regex("(?<!\\d)(2160|1440|1080|720|540|480|360|270|240)[pP]?(?!\\d)")

@@ -306,6 +306,7 @@ internal object BookmarkSheets {
         dialogTitle: String = if (initial == null) tr("添加书签", "Add Bookmark") else tr("编辑书签", "Edit Bookmark"),
         defaultTitle: String = initial?.title.orEmpty(),
         defaultUrl: String = initial?.url.orEmpty(),
+        onRemove: (() -> Unit)? = null,
         onSaved: (BookmarkItem) -> Unit
     ) {
         openPopoverSession(context, anchorView, initialWidthDp = 344, initialHasTextInput = true) { session ->
@@ -314,7 +315,13 @@ internal object BookmarkSheets {
                 initial = initial,
                 dialogTitle = dialogTitle,
                 defaultTitle = defaultTitle,
-                defaultUrl = defaultUrl
+                defaultUrl = defaultUrl,
+                onRemove = if (onRemove != null) {
+                    {
+                        onRemove()
+                        session.dismiss()
+                    }
+                } else null
             ) { saved ->
                 onSaved(saved)
                 session.dismiss()
@@ -775,6 +782,7 @@ internal object BookmarkSheets {
         dialogTitle: String = if (initial == null) tr("添加书签", "Add Bookmark") else tr("编辑书签", "Edit Bookmark"),
         defaultTitle: String = initial?.title.orEmpty(),
         defaultUrl: String = initial?.url.orEmpty(),
+        onRemove: (() -> Unit)? = null,
         onSaved: (BookmarkItem) -> Unit
     ): View {
         val context = session.context
@@ -823,10 +831,21 @@ internal object BookmarkSheets {
             gravity = Gravity.END
             setPadding(0, dp(14, context), 0, 0)
         }
-        val btnCancel = buildPillButton(context, tr("取消", "Cancel"), bgHex = "#F1F3F6", textHex = "#475569") {
-            session.pop()
+        val btnLeft = if (onRemove != null) {
+            buildPillButton(context, tr("移除书签", "Remove"), bgHex = "#FEF2F2", textHex = "#DC2626") {
+                onRemove()
+            }
+        } else {
+            buildPillButton(context, tr("取消", "Cancel"), bgHex = "#F1F3F6", textHex = "#475569") {
+                session.pop()
+            }
         }
-        val btnSave = buildPillButton(context, tr("保存", "Save"), bgHex = "#18B368", textHex = "#FFFFFF") {
+        val btnSave = buildPillButton(
+            context,
+            if (onRemove != null) tr("保存修改", "Save") else tr("保存", "Save"),
+            bgHex = "#18B368",
+            textHex = "#FFFFFF"
+        ) {
             val t = etTitle.text?.toString()?.trim().orEmpty()
             val u = etUrl.text?.toString()?.trim().orEmpty()
             if (u.isBlank()) {
@@ -836,7 +855,7 @@ internal object BookmarkSheets {
             val normalizedUrl = if (u.startsWith("http://") || u.startsWith("https://")) u else "https://$u"
             onSaved(BookmarkItem(t.ifBlank { normalizedUrl }, normalizedUrl))
         }
-        btnRow.addView(btnCancel, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply {
+        btnRow.addView(btnLeft, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f).apply {
             rightMargin = dp(8, context)
         })
         btnRow.addView(btnSave, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))

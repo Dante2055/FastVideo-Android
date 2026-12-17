@@ -62,15 +62,13 @@ import com.jinbit.fastvideo.model.StoragePaths
 import com.jinbit.fastvideo.net.HttpClients
 import com.jinbit.fastvideo.sniffer.AdBlocker
 import com.jinbit.fastvideo.sniffer.HlsSniffer
+import com.jinbit.fastvideo.sniffer.MediaRequestPolicy
 
 class BrowserViewController(
     private val context: Context,
     private val onLanguageChanged: () -> Unit = {},
     private val onDownloadEnqueued: () -> Unit
 ) {
-    companion object {
-        private val DIRECT_VIDEO_EXT_REGEX = Regex("\\.(mp4|mkv|webm|mov)(\\?.*)?$")
-    }
 
     @Keep
     private inner class FastVideoJsBridge(
@@ -95,10 +93,18 @@ class BrowserViewController(
             if (u.isNotBlank()) {
                 mainHandler.post {
                     if (u != tabRef.currentUrl) {
+                        val nextKey = pageDismissKey(u)
+                        if (nextKey != tabRef.lastSniffPageKey) {
+                            tabRef.lastSniffPageKey = nextKey
+                            tabRef.isSniffBarDismissed = false
+                        }
                         tabRef.currentUrl = u
                         sniffer.onPageReset(u)
-                        if (currentTab()?.id == tabRef.id && !urlInput.hasFocus()) {
-                            urlInput.setText(u)
+                        if (currentTab()?.id == tabRef.id) {
+                            if (!urlInput.hasFocus()) {
+                                urlInput.setText(u)
+                            }
+                            updateBookmarkStarUi()
                         }
                     }
                 }
@@ -121,11 +127,13 @@ class BrowserViewController(
         var pendingLoadUrl: String = "",
         var pageStartedForLoad: Boolean = false,
         var autoRetryCount: Int = 0,
-        var connectWatchdog: Runnable? = null
+        var connectWatchdog: Runnable? = null,
+        var isSniffBarDismissed: Boolean = false,
+        var lastSniffPageKey: String = ""
     )
 
     private enum class AddressActionState { RELOAD, STOP, GO }
-    private enum class ToolbarIconKind { HOME, MORE_VERT, CLEAR_INPUT }
+    private enum class ToolbarIconKind { HOME, MORE_VERT, CLEAR_INPUT, STAR_OUTLINE, STAR_FILLED }
 
     /**
      * Pull-to-refresh wrapper tailored for video WebViews:
@@ -181,10 +189,12 @@ class BrowserViewController(
     private lateinit var btnClearUrl: ImageView
     private lateinit var btnReload: ImageView
     private var currentActionState: AddressActionState = AddressActionState.RELOAD
-    private lateinit var btnSniffBulb: TextView
-    private lateinit var tvSniffBadge: TextView
+    private lateinit var btnBookmark: ImageView
+    private var lastBookmarkIconKind: ToolbarIconKind? = null
     private lateinit var btnTabCount: TextView
+    private lateinit var menuWrap: FrameLayout
     private lateinit var btnMenu: ImageView
+    private lateinit var dotMenuSniff: View
     private lateinit var webProgressBar: ProgressBar
     private lateinit var swipeRefresh: SmartWebSwipeRefreshLayout
     private lateinit var webContainer: FrameLayout
@@ -342,58 +352,55 @@ class BrowserViewController(
         addressBox.addView(btnClearUrl, LinearLayout.LayoutParams(dp(34), dp(42)))
         addressBox.addView(btnReload, LinearLayout.LayoutParams(dp(42), dp(42)))
 
-        val sniffWrap = FrameLayout(context).apply {
-            applyBorderlessRipple()
-            setOnClickListener { openSniffSheet() }
+        btnBookmark = toolbarVectorBtn(
+            ToolbarIconKind.STAR_OUTLINE,
+            widthDp = 42,
+            contentDesc = tr("收藏当前网页", "Bookmark this page")
+        ) {
+            onBookmarkStarClicked()
         }
-        btnSniffBulb = TextView(context).apply {
-            text = "💡"
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 18.5f)
-            includeFontPadding = false
-            gravity = Gravity.CENTER
-        }
-        tvSniffBadge = TextView(context).apply {
-            text = "0"
-            setTextColor(Color.WHITE)
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
-            typeface = Typeface.DEFAULT_BOLD
-            includeFontPadding = false
-            gravity = Gravity.CENTER
-            setPadding(dp(4), 0, dp(4), 0)
-            background = GradientDrawable().apply {
-                setColor(Color.parseColor("#18B368"))
-                cornerRadius = dp(8).toFloat()
-            }
-            visibility = View.GONE
-        }
-        sniffWrap.addView(btnSniffBulb, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT, Gravity.CENTER))
-        sniffWrap.addView(tvSniffBadge, FrameLayout.LayoutParams(WRAP_CONTENT, dp(16), Gravity.TOP or Gravity.END).apply {
-            topMargin = dp(4)
-            rightMargin = dp(2)
-        })
+        lastBookmarkIconKind = ToolbarIconKind.STAR_OUTLINE
 
         btnTabCount = TextView(context).apply {
             text = "1"
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.8f)
             typeface = Typeface.DEFAULT_BOLD
             includeFontPadding = false
             setTextColor(Color.parseColor("#1A1D1F"))
             gravity = Gravity.CENTER
             background = GradientDrawable().apply {
                 setColor(Color.TRANSPARENT)
-                cornerRadius = dp(6).toFloat()
-                setStroke(dp(2), Color.parseColor("#2C3135"))
+                cornerRadius = dpF(5.5f)
+                setStroke(dpF(2.0f).toInt().coerceAtLeast(2), Color.parseColor("#22262A"))
             }
             setOnClickListener { showTabsDialog() }
         }
         val tabWrap = FrameLayout(context).apply {
             applyBorderlessRipple()
             setOnClickListener { showTabsDialog() }
-            addView(btnTabCount, FrameLayout.LayoutParams(dp(24), dp(24), Gravity.CENTER))
+            addView(btnTabCount, FrameLayout.LayoutParams(dp(21), dp(21), Gravity.CENTER))
         }
 
         btnMenu = toolbarVectorBtn(ToolbarIconKind.MORE_VERT, widthDp = 36, contentDesc = tr("更多菜单", "More menu")) {
             showBrowserMenu()
+        }
+        dotMenuSniff = View(context).apply {
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(Color.parseColor("#18B368"))
+                setStroke(dp(1).coerceAtLeast(2), Color.WHITE)
+            }
+            visibility = View.GONE
+        }
+        menuWrap = FrameLayout(context).apply {
+            addView(btnMenu, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+            addView(
+                dotMenuSniff,
+                FrameLayout.LayoutParams(dp(9), dp(9), Gravity.TOP or Gravity.END).apply {
+                    topMargin = dp(8)
+                    rightMargin = dp(4)
+                }
+            )
         }
 
         topBar.addView(btnHome, LinearLayout.LayoutParams(dp(42), dp(44)))
@@ -401,9 +408,9 @@ class BrowserViewController(
             leftMargin = dp(2)
             rightMargin = dp(2)
         })
-        topBar.addView(sniffWrap, LinearLayout.LayoutParams(dp(42), dp(44)))
+        topBar.addView(btnBookmark, LinearLayout.LayoutParams(dp(42), dp(44)))
         topBar.addView(tabWrap, LinearLayout.LayoutParams(dp(40), dp(44)))
-        topBar.addView(btnMenu, LinearLayout.LayoutParams(dp(36), dp(44)))
+        topBar.addView(menuWrap, LinearLayout.LayoutParams(dp(36), dp(44)))
 
         pageCol.addView(topBar, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
 
@@ -471,7 +478,15 @@ class BrowserViewController(
             setTextColor(0xCCFFFFFF.toInt())
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
             setPadding(dp(10), dp(2), dp(4), dp(2))
-            setOnClickListener { floatingSniffBar.visibility = View.GONE }
+            setOnClickListener {
+                val tab = currentTab()
+                if (tab != null) {
+                    tab.isSniffBarDismissed = true
+                    updateSniffIndicators(tab.sniffer.getGroups(), false)
+                } else {
+                    floatingSniffBar.visibility = View.GONE
+                }
+            }
         }
         floatingSniffBar.addView(tvFloatingSniffText, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
         floatingSniffBar.addView(btnDismissPill)
@@ -705,6 +720,9 @@ class BrowserViewController(
             }
             bookmarksGrid.addView(card, lp)
         }
+        if (::btnBookmark.isInitialized) {
+            updateBookmarkStarUi()
+        }
     }
 
     @SuppressLint("SetJavaScriptEnabled", "ClickableViewAccessibility")
@@ -765,18 +783,13 @@ class BrowserViewController(
                 if (AdBlocker.isAdUri(uri, reqUrl)) {
                     return AdBlocker.emptyResponse(reqUrl)
                 }
-                val lower = reqUrl.lowercase()
-                val looksLikeDirectVideo = (lower.contains(".mp4") || lower.contains(".mkv") ||
-                    lower.contains(".webm") || lower.contains(".mov")) &&
-                    DIRECT_VIDEO_EXT_REGEX.containsMatchIn(lower)
-                if (lower.contains("gethttpvideoinfo.do") ||
-                    (!lower.contains("/preview.mp4") && (lower.contains(".m3u8") || looksLikeDirectVideo))
-                ) {
+                val reqHeaders = request.requestHeaders
+                if (MediaRequestPolicy.classifyRequest(reqUrl, reqHeaders) != MediaRequestPolicy.CandidateKind.NONE) {
                     sniffer.inspectCandidateUrl(
                         candidateUrl = reqUrl,
                         pageUrl = tabRef.currentUrl,
                         pageTitle = tabRef.currentTitle,
-                        requestHeaders = request.requestHeaders
+                        requestHeaders = reqHeaders
                     )
                 }
                 return super.shouldInterceptRequest(view, request)
@@ -791,6 +804,11 @@ class BrowserViewController(
                 if ((u.startsWith("http://") || u.startsWith("https://")) && u != tabRef.currentUrl) {
                     tabRef.currentTitle = ""
                 }
+                val nextKey = pageDismissKey(u)
+                if (nextKey != tabRef.lastSniffPageKey) {
+                    tabRef.lastSniffPageKey = nextKey
+                    tabRef.isSniffBarDismissed = false
+                }
                 tabRef.pageStartedForLoad = true
                 tabRef.currentUrl = u
                 tabRef.isLoading = true
@@ -801,6 +819,7 @@ class BrowserViewController(
                     if (webProgressBar.progress < 18) webProgressBar.progress = 18
                     webProgressBar.visibility = View.VISIBLE
                     updateUrlActionIcons(false)
+                    updateBookmarkStarUi()
                 }
                 injectMediaHookJs(view, runInitialSweep = false)
             }
@@ -853,6 +872,7 @@ class BrowserViewController(
                     mainHandler.removeCallbacks(stopRefreshSpinnerRunnable)
                     swipeRefresh.isRefreshing = false
                     updateUrlActionIcons(urlInput.hasFocus())
+                    updateBookmarkStarUi()
                 }
                 injectMediaHookJs(view, runInitialSweep = true)
             }
@@ -1235,7 +1255,7 @@ class BrowserViewController(
                     window.__fvHooked = true;
                     function report(u) {
                         if (!u || typeof u !== 'string' || AD_RE.test(u) || /\/preview\.mp4(\?|$)/i.test(u)) return;
-                        if (u.indexOf('getHttpVideoInfo.do') !== -1 || u.indexOf('.m3u8') !== -1 || /\.(mp4|webm|mkv)(\?|$)/i.test(u)) {
+                        if (u.indexOf('getHttpVideoInfo.do') !== -1 || u.indexOf('.m3u8') !== -1 || /\.(mp4|webm|mkv|mov|m4v|flv)(\?|$)/i.test(u)) {
                             try {
                                 var abs = new URL(u, location.href).href;
                                 if (!AD_RE.test(abs)) {
@@ -1516,39 +1536,45 @@ class BrowserViewController(
             updateUrlActionIcons(urlInput.hasFocus())
             updateSniffIndicators(tab.sniffer.getGroups(), false)
         }
+        updateBookmarkStarUi()
         syncTabWebViewLifecycles()
     }
 
+    private fun formatTopSniffMeta(top: SniffedMediaGroup): Pair<String, String> {
+        val durOrSize = when {
+            top.durationSec > 0L -> StoragePaths.formatDurationSec(top.durationSec)
+            top.maxEstimatedBytes > 0L -> StoragePaths.formatBytes(top.maxEstimatedBytes)
+            else -> ""
+        }
+        val bestRes = top.bestResolutionLabel
+        val metaParts = buildList {
+            if (durOrSize.isNotBlank()) add(durOrSize)
+            if (bestRes.isNotBlank()) add(bestRes)
+        }.joinToString(" · ")
+        val varSuffix = if (top.variants.size > 1) {
+            tr(" (${top.variants.size}清晰度)", " (${top.variants.size} qualities)")
+        } else ""
+        return metaParts to varSuffix
+    }
+
     private fun updateSniffIndicators(groups: List<SniffedMediaGroup>, newlyFound: Boolean) {
+        val tab = currentTab()
+        val isWebPage = tab != null && !tab.isHomeVisible
         val count = groups.size
-        if (count > 0) {
-            tvSniffBadge.text = count.toString()
-            tvSniffBadge.visibility = View.VISIBLE
-            btnSniffBulb.alpha = 1.0f
+        if (count > 0 && isWebPage) {
             val top = groups.first()
-            val durOrSize = when {
-                top.durationSec > 0L -> StoragePaths.formatDurationSec(top.durationSec)
-                top.maxEstimatedBytes > 0L -> StoragePaths.formatBytes(top.maxEstimatedBytes)
-                else -> ""
-            }
-            val bestRes = top.bestResolutionLabel
-            val metaParts = buildList {
-                if (durOrSize.isNotBlank()) add(durOrSize)
-                if (bestRes.isNotBlank()) add(bestRes)
-            }.joinToString(" · ")
-            val varSuffix = if (top.variants.size > 1) tr(" (${top.variants.size}清晰度)", " (${top.variants.size} qualities)") else ""
+            val (metaParts, varSuffix) = formatTopSniffMeta(top)
             tvFloatingSniffText.text = if (metaParts.isNotBlank()) {
                 tr("▶ 已嗅探 [$metaParts]$varSuffix · 播放/下载", "▶ Detected [$metaParts]$varSuffix · Play/Save")
             } else {
                 tr("▶ 已嗅探到视频$varSuffix · 点击播放/下载", "▶ Video detected$varSuffix · Tap to Play/Save")
             }
-            if (newlyFound && currentTab()?.isHomeVisible == false) {
-                floatingSniffBar.visibility = View.VISIBLE
-            }
+            val dismissed = tab!!.isSniffBarDismissed
+            floatingSniffBar.visibility = if (dismissed) View.GONE else View.VISIBLE
+            dotMenuSniff.visibility = if (dismissed) View.VISIBLE else View.GONE
         } else {
-            tvSniffBadge.visibility = View.GONE
-            btnSniffBulb.alpha = 0.5f
             floatingSniffBar.visibility = View.GONE
+            dotMenuSniff.visibility = View.GONE
         }
     }
 
@@ -1652,16 +1678,146 @@ class BrowserViewController(
         )
     }
 
+    private fun pageDismissKey(url: String): String =
+        url.substringBefore('#').substringBefore('?').trimEnd('/')
+
+    private fun normalizeBookmarkMatchKey(rawUrl: String): String {
+        val trimmed = rawUrl.trim().substringBefore('#')
+        if (trimmed.isEmpty()) return ""
+        return trimmed.trimEnd('/').lowercase()
+    }
+
+    private fun updateBookmarkStarUi() {
+        val tab = currentTab()
+        val url = tab?.currentUrl?.trim().orEmpty()
+        val isValidPage = tab != null && !tab.isHomeVisible &&
+            (url.startsWith("http://", ignoreCase = true) || url.startsWith("https://", ignoreCase = true))
+
+        if (!isValidPage) {
+            setBookmarkStarIcon(ToolbarIconKind.STAR_OUTLINE)
+            btnBookmark.alpha = 0.32f
+            btnBookmark.isEnabled = false
+            btnBookmark.contentDescription = tr("打开网页后可一键收藏", "Open a webpage to bookmark")
+            return
+        }
+
+        val matchKey = normalizeBookmarkMatchKey(url)
+        val isSaved = matchKey.isNotEmpty() &&
+            DownloadRepository.getBookmarks().any { normalizeBookmarkMatchKey(it.url) == matchKey }
+
+        btnBookmark.isEnabled = true
+        btnBookmark.alpha = 1.0f
+        if (isSaved) {
+            setBookmarkStarIcon(ToolbarIconKind.STAR_FILLED)
+            btnBookmark.contentDescription = tr("已收藏（点击编辑或移除）", "Bookmarked (tap to edit or remove)")
+        } else {
+            setBookmarkStarIcon(ToolbarIconKind.STAR_OUTLINE)
+            btnBookmark.contentDescription = tr("收藏当前网页", "Bookmark this page")
+        }
+    }
+
+    private fun setBookmarkStarIcon(kind: ToolbarIconKind) {
+        if (lastBookmarkIconKind != kind) {
+            lastBookmarkIconKind = kind
+            btnBookmark.setImageDrawable(createToolbarVectorDrawable(kind))
+        }
+    }
+
+    private fun deriveBookmarkTitle(rawTitle: String, url: String): String {
+        val cleaned = rawTitle.trim()
+            .replace(Regex("^(?:正在播放|在线播放)\\s*[:：]?\\s*"), "")
+            .trim()
+        if (cleaned.isNotBlank() && !cleaned.startsWith("http://", true) && !cleaned.startsWith("https://", true)) {
+            return cleaned
+        }
+        return runCatching {
+            android.net.Uri.parse(url).host?.removePrefix("www.").orEmpty()
+        }.getOrDefault("").ifBlank { url }
+    }
+
+    private fun onBookmarkStarClicked() {
+        dismissUrlInputAndKeyboard()
+        val tab = currentTab() ?: return
+        val url = tab.currentUrl.trim()
+        if (tab.isHomeVisible || (!url.startsWith("http://", true) && !url.startsWith("https://", true))) {
+            return
+        }
+
+        val matchKey = normalizeBookmarkMatchKey(url)
+        val list = DownloadRepository.getBookmarks().toMutableList()
+        val existingIdx = list.indexOfFirst { normalizeBookmarkMatchKey(it.url) == matchKey }
+
+        if (existingIdx < 0) {
+            val title = deriveBookmarkTitle(tab.currentTitle, url)
+            list.add(BookmarkItem(title, url))
+            DownloadRepository.saveBookmarks(list)
+            refreshBookmarksGrid()
+            btnBookmark.animate().cancel()
+            btnBookmark.scaleX = 0.85f
+            btnBookmark.scaleY = 0.85f
+            btnBookmark.animate()
+                .scaleX(1.18f)
+                .scaleY(1.18f)
+                .setDuration(110L)
+                .withEndAction {
+                    btnBookmark.animate().scaleX(1f).scaleY(1f).setDuration(110L).start()
+                }
+                .start()
+            Toast.makeText(context, tr("已收藏：$title", "Bookmarked: $title"), Toast.LENGTH_SHORT).show()
+        } else {
+            val existing = list[existingIdx]
+            BrowserSheets.showEditBookmarkDialog(
+                context = context,
+                anchorView = btnBookmark,
+                initial = existing,
+                dialogTitle = tr("已收藏网页", "Bookmarked Page"),
+                onRemove = {
+                    val currentList = DownloadRepository.getBookmarks().toMutableList()
+                    val removeIdx = currentList.indexOfFirst { normalizeBookmarkMatchKey(it.url) == matchKey }
+                        .takeIf { it >= 0 } ?: existingIdx.takeIf { it in currentList.indices }
+                    if (removeIdx != null) {
+                        currentList.removeAt(removeIdx)
+                        DownloadRepository.saveBookmarks(currentList)
+                        refreshBookmarksGrid()
+                        Toast.makeText(context, tr("已取消收藏", "Bookmark removed"), Toast.LENGTH_SHORT).show()
+                    }
+                }
+            ) { updated ->
+                val currentList = DownloadRepository.getBookmarks().toMutableList()
+                val updateIdx = currentList.indexOfFirst { normalizeBookmarkMatchKey(it.url) == matchKey }
+                    .takeIf { it >= 0 } ?: existingIdx.takeIf { it in currentList.indices }
+                if (updateIdx != null) {
+                    currentList[updateIdx] = updated
+                } else {
+                    currentList.add(updated)
+                }
+                DownloadRepository.saveBookmarks(currentList)
+                refreshBookmarksGrid()
+                Toast.makeText(context, tr("书签已更新", "Bookmark updated"), Toast.LENGTH_SHORT).show()
+            }
+        }
+    }
+
     private fun showBrowserMenu() {
         dismissUrlInputAndKeyboard()
         val tab = currentTab()
-        val canBookmark = tab != null && !tab.isHomeVisible && tab.currentUrl.isNotBlank()
+        val groups = if (tab != null && !tab.isHomeVisible) tab.sniffer.getGroups() else emptyList()
+        val sniffSubtitle = if (groups.isNotEmpty()) {
+            val (metaParts, varSuffix) = formatTopSniffMeta(groups.first())
+            if (metaParts.isNotBlank()) {
+                tr("已嗅探：$metaParts$varSuffix", "Detected: $metaParts$varSuffix")
+            } else {
+                tr("点击选择清晰度播放或下载", "Tap to play or download")
+            }
+        } else {
+            tr("当前网页暂未嗅探到视频", "No video detected on this page")
+        }
         BrowserSheets.showBrowserMenuSheet(
             context = context,
-            anchorView = btnMenu,
-            canBookmarkCurrentPage = canBookmark,
-            currentTitle = tab?.currentTitle.orEmpty(),
-            currentUrl = tab?.currentUrl.orEmpty(),
+            anchorView = menuWrap,
+            sniffCount = groups.size,
+            sniffSubtitle = sniffSubtitle,
+            onOpenSniffSheet = { openSniffSheet() },
             onOpenUrl = { url -> loadUrlInActiveTab(url) },
             onBookmarksChanged = { refreshBookmarksGrid() },
             onAdBlockToggled = { enabled ->
@@ -1876,6 +2032,13 @@ class BrowserViewController(
                 strokeCap = Paint.Cap.ROUND
                 color = Color.WHITE
             }
+            private val starFillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                style = Paint.Style.FILL_AND_STROKE
+                strokeWidth = dpF(2.0f)
+                strokeCap = Paint.Cap.ROUND
+                strokeJoin = Paint.Join.ROUND
+                color = Color.parseColor("#F59E0B")
+            }
             private val path = Path()
 
             override fun getIntrinsicWidth(): Int = dp(24)
@@ -1917,17 +2080,38 @@ class BrowserViewController(
                         canvas.drawLine(cx - d, cy - d, cx + d, cy + d, clearCrossPaint)
                         canvas.drawLine(cx + d, cy - d, cx - d, cy + d, clearCrossPaint)
                     }
+                    ToolbarIconKind.STAR_OUTLINE, ToolbarIconKind.STAR_FILLED -> {
+                        path.reset()
+                        val outerR = dpF(10.0f)
+                        val innerR = dpF(4.55f)
+                        // Shift geometric center down by +0.95dp so top vertex and bottom two legs center symmetrically
+                        val starCy = cy + dpF(0.95f)
+                        for (i in 0 until 10) {
+                            val r = if (i % 2 == 0) outerR else innerR
+                            val rad = Math.toRadians(-90.0 + i * 36.0)
+                            val x = cx + (r * Math.cos(rad)).toFloat()
+                            val y = starCy + (r * Math.sin(rad)).toFloat()
+                            if (i == 0) path.moveTo(x, y) else path.lineTo(x, y)
+                        }
+                        path.close()
+                        canvas.drawPath(
+                            path,
+                            if (kind == ToolbarIconKind.STAR_FILLED) starFillPaint else strokePaint
+                        )
+                    }
                 }
             }
 
             override fun setAlpha(alpha: Int) {
                 strokePaint.alpha = alpha
                 fillPaint.alpha = alpha
+                starFillPaint.alpha = alpha
             }
 
             override fun setColorFilter(colorFilter: ColorFilter?) {
                 strokePaint.colorFilter = colorFilter
                 fillPaint.colorFilter = colorFilter
+                starFillPaint.colorFilter = colorFilter
             }
 
             @Deprecated("Deprecated in Java")

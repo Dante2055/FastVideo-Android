@@ -58,9 +58,9 @@ internal object SettingsAndAboutSheets {
     fun showBrowserMenuSheet(
         context: Context,
         anchorView: View,
-        canBookmarkCurrentPage: Boolean,
-        currentTitle: String,
-        currentUrl: String,
+        sniffCount: Int,
+        sniffSubtitle: String,
+        onOpenSniffSheet: () -> Unit,
         onOpenUrl: (String) -> Unit,
         onBookmarksChanged: () -> Unit,
         onAdBlockToggled: (Boolean) -> Unit,
@@ -76,37 +76,20 @@ internal object SettingsAndAboutSheets {
             }
 
             val bookmarkCount = DownloadRepository.getBookmarks().size
+            val hasSniff = sniffCount > 0
 
             col.addView(
                 buildActionRow(
                     context = context,
-                    iconKind = SheetIconKind.STAR,
-                    iconTint = "#F59E0B",
-                    iconBg = "#FEF3C7",
-                    title = tr("收藏当前网页", "Bookmark This Page"),
-                    subtitle = tr("保存到起始页常用书签", "Save to start page bookmarks"),
-                    trailingValue = null
+                    iconKind = SheetIconKind.SNIFF_BULB,
+                    iconTint = if (hasSniff) "#18B368" else "#64748B",
+                    iconBg = if (hasSniff) "#E6F8EE" else "#F1F5F9",
+                    title = tr("视频嗅探列表", "Sniffed Videos"),
+                    subtitle = sniffSubtitle,
+                    trailingValue = if (hasSniff) tr("$sniffCount 个", "$sniffCount") else null
                 ) {
-                    if (!canBookmarkCurrentPage) {
-                        Toast.makeText(context, tr("请先打开一个网页再收藏", "Open a webpage first to bookmark"), Toast.LENGTH_SHORT).show()
-                    } else {
-                        session.push(344, hasTextInput = true) { sub ->
-                            BookmarkSheets.buildEditBookmarkView(
-                                session = sub,
-                                initial = null,
-                                dialogTitle = tr("添加书签", "Add Bookmark"),
-                                defaultTitle = currentTitle,
-                                defaultUrl = currentUrl
-                            ) { created ->
-                                val list = DownloadRepository.getBookmarks().toMutableList()
-                                list.add(created)
-                                DownloadRepository.saveBookmarks(list)
-                                onBookmarksChanged()
-                                Toast.makeText(context, tr("书签已保存", "Bookmark saved"), Toast.LENGTH_SHORT).show()
-                                sub.dismiss()
-                            }
-                        }
-                    }
+                    session.dismiss()
+                    onOpenSniffSheet()
                 }
             )
             col.addView(buildDivider(context))

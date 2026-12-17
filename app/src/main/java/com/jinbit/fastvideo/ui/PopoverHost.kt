@@ -40,7 +40,7 @@ internal enum class SheetIconKind {
     THREADS, STREAM_MUX, SELF_HEAL, CHIP_DECODER, LOOP, SPEED_BOLT, FILTER, FOLDER,
     PIN_TOP, EDIT_PEN, DELETE_TRASH, DRAG_HANDLE, PLAY_TRIANGLE,
     HOME_TAB, PLUS, CLOSE_X, BACK_CHEVRON, FORWARD_CHEVRON, BACK_ARROW, CHECK_MARK,
-    INFO_CIRCLE, SHARE_NODES, GLOBE_LANG, UPDATE_SYNC
+    INFO_CIRCLE, SHARE_NODES, GLOBE_LANG, UPDATE_SYNC, SNIFF_BULB
 }
 
 internal class PopoverPage(
@@ -1153,6 +1153,20 @@ internal object PopoverHost {
                         path.lineTo(cx, cy + dpF(3.0f))
                         path.lineTo(cx + dpF(2.6f), cy + dpF(0.4f))
                         canvas.drawPath(path, stroke)
+                    }
+                    SheetIconKind.SNIFF_BULB -> {
+                        val bulbCy = cy - dpF(1.8f)
+                        val r = dpF(4.8f)
+                        rect.set(cx - r, bulbCy - r, cx + r, bulbCy + r)
+                        canvas.drawArc(rect, 138f, 264f, false, stroke)
+                        val xLeft = cx - dpF(2.4f)
+                        val xRight = cx + dpF(2.4f)
+                        val neckTop = bulbCy + dpF(3.2f)
+                        val neckBot = cy + dpF(4.2f)
+                        canvas.drawLine(xLeft, neckTop, xLeft, neckBot, stroke)
+                        canvas.drawLine(xRight, neckTop, xRight, neckBot, stroke)
+                        canvas.drawLine(xLeft, neckBot, xRight, neckBot, stroke)
+                        canvas.drawLine(cx - dpF(1.8f), cy + dpF(6.6f), cx + dpF(1.8f), cy + dpF(6.6f), stroke)
                     }
                 }
             }

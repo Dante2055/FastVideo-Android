@@ -42,9 +42,9 @@ object BrowserSheets {
     fun showBrowserMenuSheet(
         context: Context,
         anchorView: View,
-        canBookmarkCurrentPage: Boolean,
-        currentTitle: String,
-        currentUrl: String,
+        sniffCount: Int,
+        sniffSubtitle: String,
+        onOpenSniffSheet: () -> Unit,
         onOpenUrl: (String) -> Unit,
         onBookmarksChanged: () -> Unit,
         onAdBlockToggled: (Boolean) -> Unit,
@@ -53,7 +53,7 @@ object BrowserSheets {
         onLanguageChanged: () -> Unit = {},
         onOpenAboutUrl: (String) -> Unit = onOpenUrl
     ) = SettingsAndAboutSheets.showBrowserMenuSheet(
-        context, anchorView, canBookmarkCurrentPage, currentTitle, currentUrl,
+        context, anchorView, sniffCount, sniffSubtitle, onOpenSniffSheet,
         onOpenUrl, onBookmarksChanged, onAdBlockToggled, onClearWebCache,
         onClearWebCacheQuietly, onLanguageChanged, onOpenAboutUrl
     )
@@ -94,9 +94,10 @@ object BrowserSheets {
         dialogTitle: String = if (initial == null) tr("添加书签", "Add Bookmark") else tr("编辑书签", "Edit Bookmark"),
         defaultTitle: String = initial?.title.orEmpty(),
         defaultUrl: String = initial?.url.orEmpty(),
+        onRemove: (() -> Unit)? = null,
         onSaved: (BookmarkItem) -> Unit
     ) = BookmarkSheets.showEditBookmarkDialog(
-        context, anchorView, initial, dialogTitle, defaultTitle, defaultUrl, onSaved
+        context, anchorView, initial, dialogTitle, defaultTitle, defaultUrl, onRemove, onSaved
     )
 
     fun showBookmarkQuickActionsPopover(
