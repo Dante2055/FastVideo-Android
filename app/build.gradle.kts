@@ -24,8 +24,8 @@ android {
         applicationId = "com.jinbit.fastvideo"
         minSdk = 29
         targetSdk = 35
-        versionCode = 41
-        versionName = "1.5.2"
+        versionCode = 42
+        versionName = "1.5.3"
         resourceConfigurations += listOf("zh", "en")
     }
 

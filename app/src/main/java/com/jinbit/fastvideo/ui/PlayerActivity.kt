@@ -100,6 +100,8 @@ class PlayerActivity : AppCompatActivity() {
     private lateinit var playerView: PlayerView
     private lateinit var controlsRoot: FrameLayout
     private lateinit var topBar: LinearLayout
+    private lateinit var topActionRow: LinearLayout
+    private lateinit var statusCluster: PlayerStatusCluster
     private lateinit var bottomBar: LinearLayout
     private lateinit var tvTitle: TextView
     private lateinit var tvModeBadge: TextView
@@ -329,6 +331,9 @@ class PlayerActivity : AppCompatActivity() {
     override fun onResume() {
         super.onResume()
         hideSystemBars()
+        if (::statusCluster.isInitialized) {
+            statusCluster.attach()
+        }
     }
 
     @SuppressLint("ClickableViewAccessibility")
@@ -388,12 +393,23 @@ class PlayerActivity : AppCompatActivity() {
         controlsRoot = FrameLayout(this)
 
         topBar = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
+            orientation = LinearLayout.VERTICAL
             background = GradientDrawable(
                 GradientDrawable.Orientation.TOP_BOTTOM,
                 intArrayOf(0xD8000000.toInt(), Color.TRANSPARENT)
             )
+        }
+        statusCluster = PlayerStatusCluster(this)
+        topBar.addView(
+            statusCluster.view,
+            LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply {
+                gravity = Gravity.END
+            }
+        )
+
+        topActionRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
         }
         btnBack = pillButton(tr("← 返回", "← Back")) { finish() }
         tvModeBadge = TextView(this).apply {
@@ -423,12 +439,18 @@ class PlayerActivity : AppCompatActivity() {
             setOnClickListener { toggleResizeMode() }
         }
 
-        topBar.addView(btnBack)
-        topBar.addView(tvModeBadge, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { leftMargin = dp(8) })
-        topBar.addView(tvTitle, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
-        topBar.addView(btnSpeed)
-        topBar.addView(btnDecoder, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { leftMargin = dp(6) })
-        topBar.addView(btnRatio, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { leftMargin = dp(6) })
+        topActionRow.addView(btnBack)
+        topActionRow.addView(tvModeBadge, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { leftMargin = dp(8) })
+        topActionRow.addView(tvTitle, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+        topActionRow.addView(btnSpeed)
+        topActionRow.addView(btnDecoder, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { leftMargin = dp(6) })
+        topActionRow.addView(btnRatio, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { leftMargin = dp(6) })
+        topBar.addView(
+            topActionRow,
+            LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply {
+                topMargin = dp(6)
+            }
+        )
 
         controlsRoot.addView(topBar, FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT, Gravity.TOP))
 
@@ -624,8 +646,7 @@ class PlayerActivity : AppCompatActivity() {
 
         val resStatusBarHeight = resources.getIdentifier("status_bar_height", "dimen", "android")
             .takeIf { it > 0 }?.let { resources.getDimensionPixelSize(it) } ?: dp(32)
-        val initSafeTop = maxOf(resStatusBarHeight + dp(6), dp(36))
-        topBar.setPadding(dp(20), initSafeTop, dp(20), dp(16))
+        topBar.setPadding(dp(20), dp(8), dp(20), dp(14))
         bottomBar.setPadding(dp(20), dp(14), dp(20), dp(18))
 
         ViewCompat.setOnApplyWindowInsetsListener(controlsRoot) { _, insets ->
@@ -636,17 +657,40 @@ class PlayerActivity : AppCompatActivity() {
             val baseSide = if (isPortrait) dp(12) else dp(22)
             val safeLeft = maxOf(cutout.left + dp(6), baseSide)
             val safeRight = maxOf(cutout.right + dp(6), baseSide)
-            val safeTop = maxOf(cutout.top + dp(4), sysBars.top + dp(4), resStatusBarHeight + dp(6), dp(36))
+
+            val screenW = controlsRoot.width.takeIf { it > 0 } ?: resources.displayMetrics.widthPixels
+            val topRightCutoutBottom = insets.displayCutout?.boundingRects
+                ?.filter { it.top < dp(64) && it.right > (screenW * 3) / 4 }
+                ?.maxOfOrNull { it.bottom } ?: 0
+            val statusTopPad = if (isPortrait) {
+                maxOf(topRightCutoutBottom + dp(4), dp(10))
+            } else {
+                maxOf(cutout.top + dp(4), dp(7))
+            }
+            val minActionRowTop = if (isPortrait) {
+                maxOf(cutout.top + dp(4), sysBars.top + dp(4), resStatusBarHeight + dp(6), dp(36))
+            } else {
+                statusTopPad + dp(22)
+            }
+            val actionGap = (minActionRowTop - (statusTopPad + dp(16))).coerceAtLeast(dp(6))
+            val effectiveActionTop = statusTopPad + dp(16) + actionGap
             val safeBottom = maxOf(navBars.bottom, dp(16))
-            topBar.setPadding(safeLeft, safeTop, safeRight, dp(14))
+
+            topBar.setPadding(safeLeft, statusTopPad, safeRight, dp(14))
+            (topActionRow.layoutParams as? LinearLayout.LayoutParams)?.let { lp ->
+                if (lp.topMargin != actionGap) {
+                    lp.topMargin = actionGap
+                    topActionRow.requestLayout()
+                }
+            }
             bottomBar.setPadding(safeLeft, dp(12), safeRight, safeBottom)
             (btnLock.layoutParams as? FrameLayout.LayoutParams)?.leftMargin = safeLeft
             (btnPlaylist.layoutParams as? FrameLayout.LayoutParams)?.rightMargin = safeRight
             (speedMenuCol.layoutParams as? FrameLayout.LayoutParams)?.apply {
-                topMargin = safeTop + dp(42)
+                topMargin = effectiveActionTop + dp(40)
                 rightMargin = safeRight + if (isPortrait) dp(12) else dp(56)
             }
-            updatePlaylistPanelBounds(isPortrait, safeTop, safeRight, safeBottom)
+            updatePlaylistPanelBounds(isPortrait, effectiveActionTop, safeRight, safeBottom)
             insets
         }
 
@@ -1428,6 +1472,9 @@ class PlayerActivity : AppCompatActivity() {
         if (!visible) speedScrim.visibility = View.GONE
         controlsRoot.visibility = if (visible) View.VISIBLE else View.GONE
         if (visible) {
+            if (!isLocked && ::statusCluster.isInitialized) {
+                statusCluster.refreshNow()
+            }
             topBar.visibility = if (isLocked) View.GONE else View.VISIBLE
             bottomBar.visibility = if (isLocked) View.GONE else View.VISIBLE
             btnPlaylist.visibility = if (isLocked) View.GONE else View.VISIBLE
@@ -2387,12 +2434,18 @@ class PlayerActivity : AppCompatActivity() {
     }
 
     override fun onPause() {
+        if (::statusCluster.isInitialized) {
+            statusCluster.detach()
+        }
         saveCurrentResumePos()
         player?.pause()
         super.onPause()
     }
 
     override fun onDestroy() {
+        if (::statusCluster.isInitialized) {
+            statusCluster.detach()
+        }
         saveCurrentResumePos()
         mainHandler.removeCallbacksAndMessages(null)
         player?.release()

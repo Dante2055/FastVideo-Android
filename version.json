@@ -1,16 +1,16 @@
 {
-  "versionCode": 41,
-  "versionName": "1.5.2",
-  "tagName": "v1.5.2",
-  "apkName": "FastVideo-v1.5.2.apk",
-  "apkSize": 4757728,
-  "sha256": "a9f795ddc97ae8f1ca04d2e1482d9f581064cd6b00ba38581c99914a616e0d49",
-  "apkUrl": "https://github.com/Dante2055/FastVideo-Android/releases/download/v1.5.2/FastVideo-v1.5.2.apk",
-  "htmlUrl": "https://github.com/Dante2055/FastVideo-Android/releases/tag/v1.5.2",
+  "versionCode": 42,
+  "versionName": "1.5.3",
+  "tagName": "v1.5.3",
+  "apkName": "FastVideo-v1.5.3.apk",
+  "apkSize": 4762710,
+  "sha256": "b1a46edbc664fa1de4c9075dc5fd1a260a4a39f0d8a387f8b46ca3aaa69485f2",
+  "apkUrl": "https://github.com/Dante2055/FastVideo-Android/releases/download/v1.5.3/FastVideo-v1.5.3.apk",
+  "htmlUrl": "https://github.com/Dante2055/FastVideo-Android/releases/tag/v1.5.3",
   "mirrorPrefixes": [
     "https://ghfast.top/",
     "https://gh-proxy.com/"
   ],
-  "notesZh": "• 修复部分 HLS 封装 MP4 在高通平台播放卡死问题：纠正音频解码器优先级选型，并支持旧版多帧 ADTS 合包 MP4 免重下直接解码播放\n• 升级 TS 转 MP4 标准封装：自动剥离 ADTS 帧头拆分为标准单帧裸 AAC 并写入 AudioSpecificConfig (csd-0)\n• 修复 B 帧视频显示时间戳（ctts）：仅在分片边界做单调保底，保留分片内 B 帧真实显示序，消除伪 1000fps 抖动",
-  "notesEn": "• Fixed playback freeze on certain HLS-muxed MP4 files on Qualcomm SoCs: restored native audio codec ranking and added transparent on-the-fly ADTS multi-frame unpacking for previously downloaded MP4s\n• Standards-compliant TS-to-MP4 AAC muxing: strips ADTS headers into single 1024-sample raw AAC access units with explicit AudioSpecificConfig (csd-0)\n• Preserved B-frame composition timestamps (ctts): enforces monotonic floor only across segment boundaries while keeping true display order within GOPs"
+  "notesZh": "• 全屏播放器新增右上角实时时间与电量显示：无需下拉系统通知栏即可查看当前时间、电池余量（低电黄/红分级预警）与充电闪电状态\n• 零轮询省电与挖孔安全区适配：采用系统广播事件驱动更新，自动避让横竖屏摄像头挖孔并随控制栏与锁屏键同步显隐",
+  "notesEn": "• Added top-right system clock & vector battery indicator in fullscreen player: check current time, battery fill level (low/critical color alerts), and charging bolt without pulling down the system shade\n• Zero-polling & display-cutout aware: event-driven broadcast updates while active, avoiding camera punch-holes across portrait/landscape and hiding automatically when controls lock"
 }

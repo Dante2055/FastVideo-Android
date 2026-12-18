@@ -9,6 +9,8 @@ import com.jinbit.fastvideo.net.MpegTsSanitizer
 import com.jinbit.fastvideo.sniffer.AdBlocker
 import com.jinbit.fastvideo.sniffer.HlsSniffer
 import com.jinbit.fastvideo.sniffer.MediaRequestPolicy
+import com.jinbit.fastvideo.ui.PlayerStatusCluster
+import android.os.BatteryManager
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -504,5 +506,48 @@ class CoreProtocolAndQueueTest {
         // Next HLS segment must floor strictly above previous segment's maxEmittedPtsUs (160_000us)
         ptsSanitizer.beginSegment()
         assertEquals(161_000L, ptsSanitizer.sanitize(150_000L))
+    }
+
+    @Test
+    fun playerStatusCluster_resolvesBatteryPercentChargingAndWarningColors() {
+        val normal = PlayerStatusCluster.resolveBatteryVisualState(
+            level = 76,
+            scale = 100,
+            status = BatteryManager.BATTERY_STATUS_DISCHARGING,
+            plugged = 0
+        )
+        assertEquals(76, normal.percent)
+        assertFalse(normal.isCharging)
+        assertEquals(PlayerStatusCluster.COLOR_NORMAL_GREEN, normal.fillColorHex)
+
+        val low = PlayerStatusCluster.resolveBatteryVisualState(
+            level = 18,
+            scale = 100,
+            status = BatteryManager.BATTERY_STATUS_DISCHARGING,
+            plugged = 0
+        )
+        assertEquals(18, low.percent)
+        assertFalse(low.isCharging)
+        assertEquals(PlayerStatusCluster.COLOR_LOW_AMBER, low.fillColorHex)
+
+        val critical = PlayerStatusCluster.resolveBatteryVisualState(
+            level = 8,
+            scale = 100,
+            status = BatteryManager.BATTERY_STATUS_DISCHARGING,
+            plugged = 0
+        )
+        assertEquals(8, critical.percent)
+        assertEquals(PlayerStatusCluster.COLOR_CRITICAL_RED, critical.fillColorHex)
+
+        // Charging at low percent must show green + charging bolt
+        val chargingLow = PlayerStatusCluster.resolveBatteryVisualState(
+            level = 9,
+            scale = 100,
+            status = BatteryManager.BATTERY_STATUS_CHARGING,
+            plugged = BatteryManager.BATTERY_PLUGGED_USB
+        )
+        assertEquals(9, chargingLow.percent)
+        assertTrue(chargingLow.isCharging)
+        assertEquals(PlayerStatusCluster.COLOR_NORMAL_GREEN, chargingLow.fillColorHex)
     }
 }
