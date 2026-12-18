@@ -1,16 +1,16 @@
 {
-  "versionCode": 40,
-  "versionName": "1.5.1",
-  "tagName": "v1.5.1",
-  "apkName": "FastVideo-v1.5.1.apk",
-  "apkSize": 4751375,
-  "sha256": "a6a80791ed6f46d017a1a3ba8b65de0ebcef290571e1210a0d89bb0c8f2fd157",
-  "apkUrl": "https://github.com/Dante2055/FastVideo-Android/releases/download/v1.5.1/FastVideo-v1.5.1.apk",
-  "htmlUrl": "https://github.com/Dante2055/FastVideo-Android/releases/tag/v1.5.1",
+  "versionCode": 41,
+  "versionName": "1.5.2",
+  "tagName": "v1.5.2",
+  "apkName": "FastVideo-v1.5.2.apk",
+  "apkSize": 4757728,
+  "sha256": "a9f795ddc97ae8f1ca04d2e1482d9f581064cd6b00ba38581c99914a616e0d49",
+  "apkUrl": "https://github.com/Dante2055/FastVideo-Android/releases/download/v1.5.2/FastVideo-v1.5.2.apk",
+  "htmlUrl": "https://github.com/Dante2055/FastVideo-Android/releases/tag/v1.5.2",
   "mirrorPrefixes": [
     "https://ghfast.top/",
     "https://gh-proxy.com/"
   ],
-  "notesZh": "• 增强跨域 no-referrer 视频嗅探兼容性：遵循真实线缆请求头策略并支持多级防盗链自动回退，解决空 Referer 校验源 403 无法嗅探/下载的问题\n• 扩展无后缀流媒体与多格式识别：支持 Sec-Fetch-Dest 视频流容器魔数校验、.m4v/.flv 格式及跨域 Cookie 作用域隔离\n• 顶栏一键收藏星号升级：顶栏改为统一矢量收藏星号（一键收藏、已收藏点击改名或移除），视频嗅探列表移入更多菜单并修复切标签页后底部嗅探条隐藏的问题",
-  "notesEn": "• Enhanced no-referrer & cross-origin iframe sniffing: honors wire Referrer-Policy headers with multi-stage fallback probing for strict anti-hotlink CDNs\n• Expanded stream detection & cookie isolation: supports extensionless <video> streams via container magic-byte verification, .m4v/.flv formats, and domain-scoped cookies\n• One-tap toolbar bookmark star: crisp vector star on the top bar (1-tap save, tap again to edit/remove), with Sniffed Videos moved to the overflow menu and persistent bottom sniff bar across tab switches"
+  "notesZh": "• 修复部分 HLS 封装 MP4 在高通平台播放卡死问题：纠正音频解码器优先级选型，并支持旧版多帧 ADTS 合包 MP4 免重下直接解码播放\n• 升级 TS 转 MP4 标准封装：自动剥离 ADTS 帧头拆分为标准单帧裸 AAC 并写入 AudioSpecificConfig (csd-0)\n• 修复 B 帧视频显示时间戳（ctts）：仅在分片边界做单调保底，保留分片内 B 帧真实显示序，消除伪 1000fps 抖动",
+  "notesEn": "• Fixed playback freeze on certain HLS-muxed MP4 files on Qualcomm SoCs: restored native audio codec ranking and added transparent on-the-fly ADTS multi-frame unpacking for previously downloaded MP4s\n• Standards-compliant TS-to-MP4 AAC muxing: strips ADTS headers into single 1024-sample raw AAC access units with explicit AudioSpecificConfig (csd-0)\n• Preserved B-frame composition timestamps (ctts): enforces monotonic floor only across segment boundaries while keeping true display order within GOPs"
 }

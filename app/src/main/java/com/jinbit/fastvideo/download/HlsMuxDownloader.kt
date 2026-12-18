@@ -22,6 +22,7 @@ import androidx.media3.extractor.PositionHolder
 import androidx.media3.extractor.SeekMap
 import androidx.media3.extractor.TrackOutput
 import com.jinbit.fastvideo.model.DownloadTask
+import com.jinbit.fastvideo.net.AdtsAacSanitizer
 import com.jinbit.fastvideo.net.HttpClients
 import com.jinbit.fastvideo.net.MpegTsSanitizer
 import com.jinbit.fastvideo.sniffer.HlsSniffer
@@ -1264,20 +1265,21 @@ object HlsMuxDownloader {
         val sourceTrackId: Int,
         val muxTrackIndex: Int,
         val minPtsUs: Long,
-        val forceMonotonicPts: Boolean
+        val isAudioTrack: Boolean
     )
 
     private class MuxingTrackOutput(
         private val muxer: MediaMuxer,
         private val muxTrackIndex: Int,
         private val minPtsUs: Long,
-        private val forceMonotonicPts: Boolean
+        private val isAudioTrack: Boolean
     ) : TrackOutput {
         private var pending = ByteArray(512 * 1024)
         private var pendingBuf = ByteBuffer.wrap(pending)
         private var pendingLen = 0
         private val bufferInfo = MediaCodec.BufferInfo()
         private var lastPtsUs = -1L
+        private val videoPtsSanitizer = AdtsAacSanitizer.VideoPtsSanitizer()
         var writtenSamples = 0
             private set
 
@@ -1333,11 +1335,14 @@ object HlsMuxDownloader {
                 } else {
                     (lastPtsUs + 33_333L).coerceAtLeast(0L)
                 }
-                if (forceMonotonicPts && ptsUs <= lastPtsUs) {
-                    ptsUs = lastPtsUs + 1000L
-                }
-                if (ptsUs > lastPtsUs) {
+                if (isAudioTrack) {
+                    if (ptsUs <= lastPtsUs) {
+                        ptsUs = lastPtsUs + 1000L
+                    }
                     lastPtsUs = ptsUs
+                } else {
+                    ptsUs = videoPtsSanitizer.sanitize(ptsUs)
+                    lastPtsUs = videoPtsSanitizer.maxEmittedPtsUs
                 }
                 val muxFlags = if ((flags and C.BUFFER_FLAG_KEY_FRAME) != 0) {
                     MediaCodec.BUFFER_FLAG_KEY_FRAME
@@ -1534,7 +1539,7 @@ object HlsMuxDownloader {
                         muxer = muxer,
                         muxTrackIndex = spec.muxTrackIndex,
                         minPtsUs = spec.minPtsUs,
-                        forceMonotonicPts = spec.forceMonotonicPts
+                        isAudioTrack = spec.isAudioTrack
                     )
                 }
 
@@ -1609,9 +1614,9 @@ object HlsMuxDownloader {
 
             val sameContainerAudio = muxA >= 0 && audioProbed != null && audioSourceFile == videoFile
             val primarySpecs = buildList {
-                add(TrackMuxSpec(videoProbed.trackId, muxV, videoProbed.minPtsUs, !videoIsFmp4))
+                add(TrackMuxSpec(videoProbed.trackId, muxV, videoProbed.minPtsUs, isAudioTrack = false))
                 if (sameContainerAudio && audioProbed != null) {
-                    add(TrackMuxSpec(audioProbed.trackId, muxA, audioProbed.minPtsUs, true))
+                    add(TrackMuxSpec(audioProbed.trackId, muxA, audioProbed.minPtsUs, isAudioTrack = true))
                 }
             }
             val primaryWritten = copyMedia3TracksToMuxer(videoFile, primarySpecs, m)
@@ -1622,7 +1627,7 @@ object HlsMuxDownloader {
             if (!sameContainerAudio && muxA >= 0 && audioProbed != null && audioSourceFile != null) {
                 copyMedia3TracksToMuxer(
                     sourceFile = audioSourceFile,
-                    specs = listOf(TrackMuxSpec(audioProbed.trackId, muxA, audioProbed.minPtsUs, true)),
+                    specs = listOf(TrackMuxSpec(audioProbed.trackId, muxA, audioProbed.minPtsUs, isAudioTrack = true)),
                     muxer = m
                 )
             }
@@ -2322,12 +2327,15 @@ object HlsMuxDownloader {
         private var discontinuityOffsetUs: Long = 0L
         var prevSegEndUs: Long = 0L
             private set
-        var lastWrittenVideoPtsUs: Long = -1L
-            private set
+        private val videoPtsSanitizer = AdtsAacSanitizer.VideoPtsSanitizer()
+        val lastWrittenVideoPtsUs: Long
+            get() = videoPtsSanitizer.maxEmittedPtsUs
         var lastWrittenAudioPtsUs: Long = -1L
             private set
 
         private val sampleBuf: ByteBuffer = ByteBuffer.allocateDirect(2 * 1024 * 1024)
+        private var audioScratch = ByteArray(64 * 1024)
+        private var audioScratchBuf = ByteBuffer.wrap(audioScratch)
         private val bufferInfo = MediaCodec.BufferInfo()
 
         fun isContinuousWith(firstVideoPtsUs: Long): Boolean {
@@ -2425,6 +2433,9 @@ object HlsMuxDownloader {
                 if (m == null) {
                     if (videoFormat == null) return MuxOutcome.INIT_MUXER_FAILED
                     populateMissingVideoCsd(extractor, extVideoTrack, videoFormat, sampleBuf)
+                    if (audioFormat != null && extAudioTrack >= 0) {
+                        populateMissingAudioCsd(extractor, extAudioTrack, audioFormat, sampleBuf)
+                    }
                     val created = MediaMuxer(partMp4.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
                     val mv = created.addTrack(videoFormat)
                     val ma = if (audioFormat != null) {
@@ -2438,6 +2449,8 @@ object HlsMuxDownloader {
                     m = created
                     didInitMuxer = true
                 }
+
+                videoPtsSanitizer.beginSegment()
 
                 val rawFirstPts = firstVideoPtsUs ?: firstAudioPtsUs
                 val segBaseUs: Long
@@ -2485,31 +2498,63 @@ object HlsMuxDownloader {
                     if (trackIdx == extVideoTrack && wantVideo) {
                         decodedSampleCount++
                         if (extFirstVideoSampleUs == null) extFirstVideoSampleUs = rawSampleUs
-                        var ptsUs = videoBaseUs + (rawSampleUs - extFirstVideoSampleUs)
-                        if (skipUpToVideoPtsUs >= 0L && ptsUs <= skipUpToVideoPtsUs + 5_000L) {
-                            if (ptsUs > segMaxEndUs) segMaxEndUs = ptsUs
+                        val candidatePtsUs = videoBaseUs + (rawSampleUs - extFirstVideoSampleUs)
+                        if (skipUpToVideoPtsUs >= 0L && candidatePtsUs <= skipUpToVideoPtsUs + 5_000L) {
+                            if (candidatePtsUs > segMaxEndUs) segMaxEndUs = candidatePtsUs
                             extractor.advance()
                             continue
                         }
-                        if (ptsUs <= lastWrittenVideoPtsUs) ptsUs = lastWrittenVideoPtsUs + 1000L
+                        val ptsUs = videoPtsSanitizer.sanitize(candidatePtsUs)
                         if (ptsUs > segMaxEndUs) segMaxEndUs = ptsUs
                         bufferInfo.set(0, size, ptsUs, flags)
                         m.writeSampleData(muxVideoTrack, sampleBuf, bufferInfo)
-                        lastWrittenVideoPtsUs = ptsUs
                     } else if (trackIdx == extAudioTrack && wantAudio) {
                         decodedSampleCount++
                         if (extFirstAudioSampleUs == null) extFirstAudioSampleUs = rawSampleUs
-                        var ptsUs = audioBaseUs + (rawSampleUs - extFirstAudioSampleUs)
-                        if (skipUpToAudioPtsUs >= 0L && ptsUs <= skipUpToAudioPtsUs + 5_000L) {
-                            if (ptsUs > segMaxEndUs) segMaxEndUs = ptsUs
-                            extractor.advance()
-                            continue
+                        val baseAudioPtsUs = audioBaseUs + (rawSampleUs - extFirstAudioSampleUs)
+                        if (size > audioScratch.size) {
+                            var cap = audioScratch.size * 2
+                            while (cap < size) cap *= 2
+                            audioScratch = ByteArray(cap)
+                            audioScratchBuf = ByteBuffer.wrap(audioScratch)
                         }
-                        if (ptsUs <= lastWrittenAudioPtsUs) ptsUs = lastWrittenAudioPtsUs + 1000L
-                        if (ptsUs > segMaxEndUs) segMaxEndUs = ptsUs
-                        bufferInfo.set(0, size, ptsUs, flags)
-                        m.writeSampleData(muxAudioTrack, sampleBuf, bufferInfo)
-                        lastWrittenAudioPtsUs = ptsUs
+                        sampleBuf.position(0)
+                        sampleBuf.get(audioScratch, 0, size)
+                        sampleBuf.position(0)
+
+                        val split = AdtsAacSanitizer.splitAdtsFrames(
+                            audioScratch,
+                            0,
+                            size,
+                            baseAudioPtsUs.coerceAtLeast(0L)
+                        )
+                        if (split != null) {
+                            for (frame in split.frames) {
+                                var fPts = frame.ptsUs
+                                if (skipUpToAudioPtsUs >= 0L && fPts <= skipUpToAudioPtsUs + 5_000L) {
+                                    if (fPts > segMaxEndUs) segMaxEndUs = fPts
+                                    continue
+                                }
+                                if (fPts <= lastWrittenAudioPtsUs) fPts = lastWrittenAudioPtsUs + 1000L
+                                if (fPts > segMaxEndUs) segMaxEndUs = fPts
+                                audioScratchBuf.clear()
+                                bufferInfo.set(frame.offset, frame.length, fPts, MediaCodec.BUFFER_FLAG_KEY_FRAME)
+                                m.writeSampleData(muxAudioTrack, audioScratchBuf, bufferInfo)
+                                lastWrittenAudioPtsUs = fPts
+                            }
+                        } else {
+                            var ptsUs = baseAudioPtsUs
+                            if (skipUpToAudioPtsUs >= 0L && ptsUs <= skipUpToAudioPtsUs + 5_000L) {
+                                if (ptsUs > segMaxEndUs) segMaxEndUs = ptsUs
+                                extractor.advance()
+                                continue
+                            }
+                            if (ptsUs <= lastWrittenAudioPtsUs) ptsUs = lastWrittenAudioPtsUs + 1000L
+                            if (ptsUs > segMaxEndUs) segMaxEndUs = ptsUs
+                            bufferInfo.set(0, size, ptsUs, flags)
+                            m.writeSampleData(muxAudioTrack, sampleBuf, bufferInfo)
+                            lastWrittenAudioPtsUs = ptsUs
+                        }
                     }
                     extractor.advance()
                 }
@@ -2602,6 +2647,48 @@ object HlsMuxDownloader {
         } finally {
             extractor.seekTo(0L, MediaExtractor.SEEK_TO_CLOSEST_SYNC)
             extractor.unselectTrack(videoTrackIndex)
+        }
+    }
+
+    /**
+     * Normalizes ADTS AAC track format into standard ISO 14496-3 raw MP4 `mp4a` format (`csd-0` = 2-byte
+     * AudioSpecificConfig, `KEY_IS_ADTS` stripped) before [MediaMuxer.addTrack].
+     */
+    private fun populateMissingAudioCsd(
+        extractor: MediaExtractor,
+        audioTrackIndex: Int,
+        audioFormat: MediaFormat,
+        scratchBuf: ByteBuffer
+    ) {
+        if (audioTrackIndex < 0) return
+        val mime = audioFormat.getString(MediaFormat.KEY_MIME).orEmpty()
+        if (mime != MediaFormat.MIMETYPE_AUDIO_AAC) return
+
+        extractor.selectTrack(audioTrackIndex)
+        try {
+            var scanned = 0
+            while (scanned < 16) {
+                scratchBuf.clear()
+                val sz = extractor.readSampleData(scratchBuf, 0)
+                if (sz <= 0) break
+                val arr = ByteArray(sz)
+                scratchBuf.get(arr)
+                val split = AdtsAacSanitizer.splitAdtsFrames(arr, 0, sz, 0L)
+                if (split != null) {
+                    val cfg = split.config
+                    audioFormat.setByteBuffer("csd-0", ByteBuffer.wrap(cfg.csd0))
+                    audioFormat.setInteger(MediaFormat.KEY_SAMPLE_RATE, cfg.sampleRate)
+                    audioFormat.setInteger(MediaFormat.KEY_CHANNEL_COUNT, cfg.channelCount)
+                    audioFormat.setInteger(MediaFormat.KEY_AAC_PROFILE, cfg.audioObjectType)
+                    audioFormat.removeKey(MediaFormat.KEY_IS_ADTS)
+                    break
+                }
+                extractor.advance()
+                scanned++
+            }
+        } finally {
+            extractor.seekTo(0L, MediaExtractor.SEEK_TO_CLOSEST_SYNC)
+            extractor.unselectTrack(audioTrackIndex)
         }
     }
 

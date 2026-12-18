@@ -925,6 +925,12 @@ class PlayerActivity : AppCompatActivity() {
                     .ifEmpty { defaultList }
             }
 
+            if (!mimeType.startsWith("video/", ignoreCase = true)) {
+                // Keep Android's native audio codec ranking (AOSP c2.android.aac.decoder rank=8 ahead of
+                // vendor c2.qti.aac.hw.decoder rank=256, whose 4-buffer output pool stalls on multi-frame samples).
+                return@MediaCodecSelector candidates
+            }
+
             if (!useSoftwareDecoder || requiresSecureDecoder) {
                 val qcomHw = candidates.filter { info ->
                     !info.softwareOnly &&
@@ -1052,8 +1058,9 @@ class PlayerActivity : AppCompatActivity() {
         val uri = if (uriStr.startsWith("/")) Uri.fromFile(File(uriStr)) else Uri.parse(uriStr)
         val mediaItem = MediaItem.fromUri(uri)
 
+        val progressiveExtractors = StreamingMediaSupport.buildProgressiveExtractorsFactory()
         val mediaSource = if (isLocalFile) {
-            ProgressiveMediaSource.Factory(DefaultDataSource.Factory(this))
+            ProgressiveMediaSource.Factory(DefaultDataSource.Factory(this), progressiveExtractors)
                 .createMediaSource(mediaItem)
         } else if (isHls) {
             val hlsFactory = HlsMediaSource.Factory(StreamingMediaSupport.buildDataSourceFactory(headers))
@@ -1068,7 +1075,7 @@ class PlayerActivity : AppCompatActivity() {
                 videoSource
             }
         } else {
-            ProgressiveMediaSource.Factory(StreamingMediaSupport.buildDataSourceFactory(headers))
+            ProgressiveMediaSource.Factory(StreamingMediaSupport.buildDataSourceFactory(headers), progressiveExtractors)
                 .createMediaSource(mediaItem)
         }
 
@@ -2099,8 +2106,10 @@ class PlayerActivity : AppCompatActivity() {
                 playImmediately = true
             )
         } else {
-            val mediaSource = ProgressiveMediaSource.Factory(DefaultDataSource.Factory(this))
-                .createMediaSource(MediaItem.fromUri(Uri.fromFile(item.file)))
+            val mediaSource = ProgressiveMediaSource.Factory(
+                DefaultDataSource.Factory(this),
+                StreamingMediaSupport.buildProgressiveExtractorsFactory()
+            ).createMediaSource(MediaItem.fromUri(Uri.fromFile(item.file)))
             oldPlayer.setMediaSource(mediaSource)
             oldPlayer.seekTo(startMs)
             oldPlayer.prepare()

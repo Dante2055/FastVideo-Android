@@ -3,6 +3,7 @@ package com.jinbit.fastvideo
 import com.jinbit.fastvideo.download.DownloadRepository
 import com.jinbit.fastvideo.download.HlsMuxDownloader
 import com.jinbit.fastvideo.model.LocalVideoScanner
+import com.jinbit.fastvideo.net.AdtsAacSanitizer
 import com.jinbit.fastvideo.net.AppUpdater
 import com.jinbit.fastvideo.net.MpegTsSanitizer
 import com.jinbit.fastvideo.sniffer.AdBlocker
@@ -452,5 +453,56 @@ class CoreProtocolAndQueueTest {
         assertTrue(MediaRequestPolicy.hasVideoContainerSignature(webmEbml, webmEbml.size))
         assertTrue(MediaRequestPolicy.hasVideoContainerSignature(flvHdr, flvHdr.size))
         assertFalse(MediaRequestPolicy.hasVideoContainerSignature(htmlErr, htmlErr.size))
+    }
+
+    @Test
+    fun adtsAacSanitizer_splitsConcatenatedAdtsBlobAndPreservesBFramePts() {
+        // Real 3-frame ADTS PES prefix captured from MPEG2TSExtractor (28B + 13B + 13B, 44.1kHz stereo AAC-LC)
+        val hex = "fff15080039ffcdc004c61766336312e332e31303000422008c11838" +
+            "fff1508001bffc211004608c1c" +
+            "fff1508001bffc211004608c1c"
+        val adtsBlob = ByteArray(hex.length / 2) { i ->
+            hex.substring(i * 2, i * 2 + 2).toInt(16).toByte()
+        }
+
+        val split = AdtsAacSanitizer.splitAdtsFrames(adtsBlob, 0, adtsBlob.size, basePtsUs = 100_000L)
+        assertNotNull(split)
+        assertEquals(44100, split!!.config.sampleRate)
+        assertEquals(2, split.config.channelCount)
+        assertEquals(2, split.config.audioObjectType)
+        assertArrayEquals(byteArrayOf(0x12, 0x10), split.config.csd0)
+
+        assertEquals(3, split.frames.size)
+        assertEquals(7, split.frames[0].offset)
+        assertEquals(21, split.frames[0].length)
+        assertEquals(100_000L, split.frames[0].ptsUs)
+
+        assertEquals(28 + 7, split.frames[1].offset)
+        assertEquals(6, split.frames[1].length)
+        assertEquals(100_000L + (1024L * 1_000_000L) / 44100L, split.frames[1].ptsUs)
+
+        assertEquals(28 + 13 + 7, split.frames[2].offset)
+        assertEquals(6, split.frames[2].length)
+        assertEquals(100_000L + (2048L * 1_000_000L) / 44100L, split.frames[2].ptsUs)
+
+        // Raw non-ADTS AAC access unit must pass through as null
+        val rawAac = byteArrayOf(0x21, 0x10, 0x04, 0x60, 0x8C.toByte(), 0x1C, 0x00, 0x00)
+        assertNull(AdtsAacSanitizer.splitAdtsFrames(rawAac, 0, rawAac.size, 0L))
+
+        // B-frame GOP in decode order: I0(0), P4(160ms), B1(40ms), B2(80ms), B3(120ms)
+        val ptsSanitizer = AdtsAacSanitizer.VideoPtsSanitizer()
+        ptsSanitizer.beginSegment()
+        assertEquals(0L, ptsSanitizer.sanitize(0L))
+        assertEquals(160_000L, ptsSanitizer.sanitize(160_000L))
+        assertEquals(40_000L, ptsSanitizer.sanitize(40_000L))
+        assertEquals(80_000L, ptsSanitizer.sanitize(80_000L))
+        assertEquals(120_000L, ptsSanitizer.sanitize(120_000L))
+        // Exact duplicate within same segment gets +1000us collision nudge
+        assertEquals(121_000L, ptsSanitizer.sanitize(120_000L))
+        assertEquals(160_000L, ptsSanitizer.maxEmittedPtsUs)
+
+        // Next HLS segment must floor strictly above previous segment's maxEmittedPtsUs (160_000us)
+        ptsSanitizer.beginSegment()
+        assertEquals(161_000L, ptsSanitizer.sanitize(150_000L))
     }
 }
