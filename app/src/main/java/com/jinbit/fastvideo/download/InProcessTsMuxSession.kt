@@ -377,6 +377,7 @@ internal class InProcessTsMuxSession(
         if (!isMpegTs) {
             activeTsRun?.close()
             activeTsRun = null
+            annexBNormalizer.reset()
             return muxGenericContainerRange(
                 reader = reader,
                 byteLength = byteLength,

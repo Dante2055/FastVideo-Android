@@ -26,6 +26,7 @@ import androidx.media3.extractor.PositionHolder
 import androidx.media3.extractor.SeekMap
 import androidx.media3.extractor.TrackOutput
 import androidx.media3.extractor.mp4.Mp4Extractor
+import androidx.media3.extractor.text.SubtitleParser
 import androidx.media3.extractor.ts.DefaultTsPayloadReaderFactory
 import com.jinbit.fastvideo.sniffer.MediaRequestPolicy
 import java.io.EOFException
@@ -79,7 +80,7 @@ object StreamingMediaSupport {
                     effectiveUri = uri
                     effectiveHeaders = responseHeaders
                 }
-                return delegate.createExtractor(
+                val rawExtractor = delegate.createExtractor(
                     effectiveUri,
                     format,
                     muxedCaptionFormats,
@@ -88,6 +89,58 @@ object StreamingMediaSupport {
                     sniffingExtractorInput,
                     playerId
                 )
+                return wrapHlsChunkExtractor(rawExtractor)
+            }
+
+            override fun setSubtitleParserFactory(subtitleParserFactory: SubtitleParser.Factory): HlsExtractorFactory {
+                delegate.setSubtitleParserFactory(subtitleParserFactory)
+                return this
+            }
+
+            override fun experimentalParseSubtitlesDuringExtraction(parseSubtitlesDuringExtraction: Boolean): HlsExtractorFactory {
+                delegate.experimentalParseSubtitlesDuringExtraction(parseSubtitlesDuringExtraction)
+                return this
+            }
+
+            override fun getOutputTextFormat(sourceFormat: Format): Format {
+                return delegate.getOutputTextFormat(sourceFormat)
+            }
+        }
+    }
+
+    private fun wrapHlsChunkExtractor(raw: HlsMediaChunkExtractor): HlsMediaChunkExtractor {
+        return object : HlsMediaChunkExtractor {
+            private val videoWrappers = ArrayList<NonVclFilteringVideoTrackOutput>(2)
+
+            override fun init(extractorOutput: ExtractorOutput) {
+                videoWrappers.clear()
+                raw.init(object : ExtractorOutput {
+                    override fun track(id: Int, type: Int): TrackOutput {
+                        val downstream = extractorOutput.track(id, type)
+                        return if (type == C.TRACK_TYPE_VIDEO) {
+                            NonVclFilteringVideoTrackOutput(downstream).also { videoWrappers.add(it) }
+                        } else {
+                            downstream
+                        }
+                    }
+
+                    override fun endTracks() = extractorOutput.endTracks()
+
+                    override fun seekMap(seekMap: SeekMap) = extractorOutput.seekMap(seekMap)
+                })
+            }
+
+            override fun read(extractorInput: ExtractorInput): Boolean = raw.read(extractorInput)
+
+            override fun isPackedAudioExtractor(): Boolean = raw.isPackedAudioExtractor()
+
+            override fun isReusable(): Boolean = raw.isReusable()
+
+            override fun recreate(): HlsMediaChunkExtractor = wrapHlsChunkExtractor(raw.recreate())
+
+            override fun onTruncatedSegmentParsed() {
+                for (v in videoWrappers) v.onSeek()
+                raw.onTruncatedSegmentParsed()
             }
         }
     }

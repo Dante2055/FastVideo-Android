@@ -172,6 +172,14 @@ class PlayerActivity : AppCompatActivity() {
     private val mainHandler = Handler(Looper.getMainLooper())
     private var isUserSeeking = false
     private var isLocked = false
+    private var lastSeekBarDispatchAtMs = 0L
+    private var lastSeekBarDispatchedTargetMs = -1L
+
+    private val showBufferingSpinnerRunnable = Runnable {
+        if (player?.playbackState == Player.STATE_BUFFERING) {
+            loadingSpinner.visibility = View.VISIBLE
+        }
+    }
 
     private enum class TransportIconKind { PLAY, PAUSE, PREV, NEXT, ORIENTATION_COMBO }
     private var lastPlayIconIsPlaying: Boolean? = null
@@ -365,7 +373,7 @@ class PlayerActivity : AppCompatActivity() {
         root.addView(playerView, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
 
         loadingSpinner = ProgressBar(this).apply {
-            visibility = View.VISIBLE
+            visibility = if (isLocalFile) View.GONE else View.VISIBLE
         }
         root.addView(
             loadingSpinner,
@@ -608,21 +616,31 @@ class PlayerActivity : AppCompatActivity() {
                         val dur = player?.duration?.takeIf { it > 0 } ?: return
                         val target = (dur * progress) / 1000L
                         tvTimeCurrent.text = StoragePaths.formatPositionSec(target / 1000L)
-                        player?.setSeekParameters(SeekParameters.CLOSEST_SYNC)
-                        player?.seekTo(target)
+                        val now = SystemClock.uptimeMillis()
+                        if (now - lastSeekBarDispatchAtMs >= PlayerPlaybackPolicy.SCRUB_PREVIEW_THROTTLE_MS) {
+                            lastSeekBarDispatchAtMs = now
+                            lastSeekBarDispatchedTargetMs = target
+                            player?.setSeekParameters(PlayerPlaybackPolicy.SCRUB_SEEK_PARAMETERS)
+                            player?.seekTo(target)
+                        }
                     }
                 }
 
                 override fun onStartTrackingTouch(sb: SeekBar?) {
                     isUserSeeking = true
+                    lastSeekBarDispatchAtMs = 0L
+                    lastSeekBarDispatchedTargetMs = -1L
                     mainHandler.removeCallbacks(autoHideRunnable)
                 }
 
                 override fun onStopTrackingTouch(sb: SeekBar?) {
                     val dur = player?.duration?.takeIf { it > 0 }
                     if (dur != null && sb != null) {
-                        player?.setSeekParameters(SeekParameters.DEFAULT)
-                        player?.seekTo((dur * sb.progress) / 1000L)
+                        val target = (dur * sb.progress) / 1000L
+                        if (PlayerPlaybackPolicy.shouldDispatchFinalReleaseSeek(target, lastSeekBarDispatchedTargetMs)) {
+                            player?.setSeekParameters(PlayerPlaybackPolicy.SCRUB_SEEK_PARAMETERS)
+                            player?.seekTo(target)
+                        }
                     }
                     isUserSeeking = false
                     scheduleAutoHide()
@@ -894,7 +912,7 @@ class PlayerActivity : AppCompatActivity() {
                         if (gestureMode == 0 && (abs(dx) > threshold || abs(dy) > threshold)) {
                             gestureMode = if (abs(dx) >= abs(dy)) {
                                 isUserSeeking = true
-                                player?.setSeekParameters(SeekParameters.CLOSEST_SYNC)
+                                player?.setSeekParameters(PlayerPlaybackPolicy.SCRUB_SEEK_PARAMETERS)
                                 1
                             } else if (startX < v.width / 2f) {
                                 2
@@ -966,8 +984,10 @@ class PlayerActivity : AppCompatActivity() {
                             scheduleAutoHide()
                         }
                     } else if (gestureMode == 1) {
-                        player?.seekTo(seekTargetPos)
-                        player?.setSeekParameters(SeekParameters.DEFAULT)
+                        if (PlayerPlaybackPolicy.shouldDispatchFinalReleaseSeek(seekTargetPos, lastLivePreviewPos)) {
+                            player?.setSeekParameters(PlayerPlaybackPolicy.SCRUB_SEEK_PARAMETERS)
+                            player?.seekTo(seekTargetPos)
+                        }
                         isUserSeeking = false
                         mainHandler.postDelayed({ centerHud.visibility = View.GONE }, 350L)
                     } else if (gestureMode != 0) {
@@ -988,12 +1008,7 @@ class PlayerActivity : AppCompatActivity() {
         playImmediately: Boolean = true,
         announceCodecOnReady: Boolean = false
     ) {
-        // Fast 800ms playback start + generous 90s / 64MB stream buffer for high-bitrate streams
-        val loadControl = DefaultLoadControl.Builder()
-            .setBufferDurationsMs(25_000, 90_000, 800, 1_800)
-            .setTargetBufferBytes(64 * 1024 * 1024)
-            .setPrioritizeTimeOverSizeThresholds(true)
-            .build()
+        val loadControl = PlayerPlaybackPolicy.buildLoadControl(isLocalFile)
 
         // Tailored for Snapdragon 750G (SM7225 / lito) Venus VPU:
         // Prefer non-secure OMX.qcom.video.decoder.* / c2.qti.* hardware decoders (100Mbps, 16 instances, 979200 mb/s),
@@ -1207,7 +1222,20 @@ class PlayerActivity : AppCompatActivity() {
 
         exo.addListener(object : Player.Listener {
             override fun onPlaybackStateChanged(playbackState: Int) {
-                loadingSpinner.visibility = if (playbackState == Player.STATE_BUFFERING) View.VISIBLE else View.GONE
+                if (playbackState == Player.STATE_BUFFERING) {
+                    mainHandler.removeCallbacks(showBufferingSpinnerRunnable)
+                    if (isLocalFile) {
+                        mainHandler.postDelayed(
+                            showBufferingSpinnerRunnable,
+                            PlayerPlaybackPolicy.LOCAL_BUFFERING_SPINNER_DELAY_MS
+                        )
+                    } else {
+                        loadingSpinner.visibility = View.VISIBLE
+                    }
+                } else {
+                    mainHandler.removeCallbacks(showBufferingSpinnerRunnable)
+                    loadingSpinner.visibility = View.GONE
+                }
                 if (playbackState == Player.STATE_READY) {
                     btnErrorRetry.visibility = View.GONE
                 } else if (playbackState == Player.STATE_ENDED) {
@@ -1304,11 +1332,13 @@ class PlayerActivity : AppCompatActivity() {
         exo.setMediaSource(mediaSource)
         if (overrideStartPosMs != null) {
             if (overrideStartPosMs > 0L) {
+                exo.setSeekParameters(PlayerPlaybackPolicy.SCRUB_SEEK_PARAMETERS)
                 exo.seekTo(overrideStartPosMs)
             }
         } else if (isLocalFile) {
             val resumeMs = DownloadRepository.getResumePosition(resumeKey)
             if (resumeMs > 5_000L) {
+                exo.setSeekParameters(PlayerPlaybackPolicy.SCRUB_SEEK_PARAMETERS)
                 exo.seekTo(resumeMs)
                 flashHud(tr("已恢复上次进度 ${StoragePaths.formatDurationSec(resumeMs / 1000L)}", "Resumed at ${StoragePaths.formatDurationSec(resumeMs / 1000L)}"))
             }
@@ -1423,6 +1453,7 @@ class PlayerActivity : AppCompatActivity() {
         val p = player ?: return
         val dur = p.duration.takeIf { it > 0 } ?: Long.MAX_VALUE
         val target = (p.currentPosition + deltaMs).coerceIn(0L, dur)
+        p.setSeekParameters(PlayerPlaybackPolicy.seekParametersForRelativeStep(deltaMs))
         p.seekTo(target)
         val absSec = abs(deltaMs) / 1000L
         val signChar = if (deltaMs > 0) "+" else "-"
@@ -1540,7 +1571,11 @@ class PlayerActivity : AppCompatActivity() {
             if (dur > 0L) {
                 tvTimeTotal.text = StoragePaths.formatDurationSec(dur / 1000L)
                 seekBar.progress = ((pos * 1000L) / dur).toInt().coerceIn(0, 1000)
-                seekBar.secondaryProgress = ((p.bufferedPosition * 1000L) / dur).toInt().coerceIn(0, 1000)
+                seekBar.secondaryProgress = PlayerPlaybackPolicy.computeSecondaryProgressPermille(
+                    isLocalFile = isLocalFile,
+                    bufferedPositionMs = p.bufferedPosition,
+                    durationMs = dur
+                )
             }
         }
     }
@@ -2251,6 +2286,7 @@ class PlayerActivity : AppCompatActivity() {
                 isHlsBase = false
             )
             oldPlayer.setMediaSource(mediaSource)
+            oldPlayer.setSeekParameters(PlayerPlaybackPolicy.SCRUB_SEEK_PARAMETERS)
             oldPlayer.seekTo(startMs)
             oldPlayer.prepare()
             // Retain user's selected playback speed (e.g., 2x stays 2x across episodes/movies!)

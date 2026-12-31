@@ -21,6 +21,7 @@ import com.jinbit.fastvideo.subtitle.ResolvedSubtitleTrack
 import com.jinbit.fastvideo.subtitle.SubtitleCue
 import com.jinbit.fastvideo.subtitle.SubtitleParser
 import com.jinbit.fastvideo.subtitle.SubtitleTrackSpec
+import com.jinbit.fastvideo.ui.PlayerPlaybackPolicy
 import com.jinbit.fastvideo.ui.PlayerStatusCluster
 import android.os.BatteryManager
 import kotlinx.coroutines.CompletableDeferred
@@ -1772,5 +1773,36 @@ class CoreProtocolAndQueueTest {
         assertFalse(AppUpdater.isNewerVersion("1.5.4-beta1", "1.5.4"))
         assertFalse(AppUpdater.isNewerVersion("1.5.4+build99", "1.5.4"))
         assertEquals("evil.apk", AppUpdater.sanitizeApkFileName("../../evil.apk"))
+    }
+
+    @Test
+    fun playerPlaybackPolicy_hidesLocalBufferBarUsesLowLatencyThresholdsAndAvoidsRedundantDoubleSeek() {
+        // Local files must NEVER render a fake "buffering/downloading" grey bar on the SeekBar
+        assertEquals(0, PlayerPlaybackPolicy.computeSecondaryProgressPermille(isLocalFile = true, bufferedPositionMs = 90_000L, durationMs = 1_800_000L))
+        // Online streams continue displaying real network buffered progress
+        assertEquals(250, PlayerPlaybackPolicy.computeSecondaryProgressPermille(isLocalFile = false, bufferedPositionMs = 450_000L, durationMs = 1_800_000L))
+
+        val localSpec = PlayerPlaybackPolicy.bufferSpecFor(isLocalFile = true)
+        val onlineSpec = PlayerPlaybackPolicy.bufferSpecFor(isLocalFile = false)
+        assertTrue("Local playback start threshold must be <= 100ms for instant post-seek start", localSpec.bufferForPlaybackMs <= 100)
+        assertTrue("Online stream keeps anti-jitter start threshold >= 500ms", onlineSpec.bufferForPlaybackMs >= 500)
+
+        // Directional seek parameters cover full 10.0s (250-frame) GOPs (span >= 10.0s) while keeping monotonic direction (< 10s counter-tolerance)
+        val fwdStep = PlayerPlaybackPolicy.seekParametersForRelativeStep(10_000L)
+        assertTrue(fwdStep.toleranceBeforeUs in 0L..3_000_000L)
+        assertTrue(fwdStep.toleranceBeforeUs + fwdStep.toleranceAfterUs >= 10_000_000L)
+
+        val bwdStep = PlayerPlaybackPolicy.seekParametersForRelativeStep(-10_000L)
+        assertTrue(bwdStep.toleranceAfterUs in 0L..3_000_000L)
+        assertTrue(bwdStep.toleranceBeforeUs + bwdStep.toleranceAfterUs >= 10_000_000L)
+
+        val bigJump = PlayerPlaybackPolicy.seekParametersForRelativeStep(60_000L)
+        assertEquals(10_000_000L, bigJump.toleranceBeforeUs)
+        assertEquals(10_000_000L, bigJump.toleranceAfterUs)
+
+        // Lifting finger on SeekBar after a live preview at the same target must NOT trigger a second MediaCodec flush
+        assertFalse(PlayerPlaybackPolicy.shouldDispatchFinalReleaseSeek(targetMs = 600_000L, lastDispatchedMs = 600_050L))
+        assertTrue(PlayerPlaybackPolicy.shouldDispatchFinalReleaseSeek(targetMs = 605_000L, lastDispatchedMs = 600_000L))
+        assertTrue(PlayerPlaybackPolicy.shouldDispatchFinalReleaseSeek(targetMs = 0L, lastDispatchedMs = -1L))
     }
 }

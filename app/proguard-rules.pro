@@ -1,8 +1,12 @@
 # Preserve WebView JavascriptInterface bridge classes (must remain public) & methods
--keepattributes *Annotation*,SourceFile,LineNumberTable
+# IMPORTANT: use -keepclasseswithmembers (NOT -keep public class *), otherwise R8 retains every
+# unused public class across Media3 / AndroidX / OkHttp (+1.7 MB DEX bloat).
+-keepattributes JavascriptInterface,*Annotation*,SourceFile,LineNumberTable
 -renamesourcefileattribute SourceFile
 
--keep public class * {
+-keep @androidx.annotation.Keep public class *
+
+-keepclasseswithmembers public class * {
     @android.webkit.JavascriptInterface <methods>;
 }
 
