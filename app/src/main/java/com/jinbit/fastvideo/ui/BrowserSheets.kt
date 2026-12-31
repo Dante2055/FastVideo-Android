@@ -44,6 +44,9 @@ object BrowserSheets {
         anchorView: View,
         sniffCount: Int,
         sniffSubtitle: String,
+        isWebPageActive: Boolean,
+        isDesktopSite: Boolean,
+        onDesktopSiteToggled: (Boolean) -> Unit,
         onOpenSniffSheet: () -> Unit,
         onOpenUrl: (String) -> Unit,
         onBookmarksChanged: () -> Unit,
@@ -53,8 +56,9 @@ object BrowserSheets {
         onLanguageChanged: () -> Unit = {},
         onOpenAboutUrl: (String) -> Unit = onOpenUrl
     ) = SettingsAndAboutSheets.showBrowserMenuSheet(
-        context, anchorView, sniffCount, sniffSubtitle, onOpenSniffSheet,
-        onOpenUrl, onBookmarksChanged, onAdBlockToggled, onClearWebCache,
+        context, anchorView, sniffCount, sniffSubtitle,
+        isWebPageActive, isDesktopSite, onDesktopSiteToggled,
+        onOpenSniffSheet, onOpenUrl, onBookmarksChanged, onAdBlockToggled, onClearWebCache,
         onClearWebCacheQuietly, onLanguageChanged, onOpenAboutUrl
     )
 
@@ -145,10 +149,17 @@ object BrowserSheets {
         taskTitle: String,
         originUrl: String,
         onOpenOrigin: () -> Unit,
+        onPrioritize: (() -> Unit)? = null,
+        resumableCount: Int = 0,
+        onResumeAll: (() -> Unit)? = null,
+        pausableCount: Int = 0,
+        onPauseAll: (() -> Unit)? = null,
         onDeleteWithFile: () -> Unit,
         onRemoveRecordOnly: () -> Unit
     ) = MediaActionSheets.showDownloadTaskActionsPopover(
-        context, anchorView, taskTitle, originUrl, onOpenOrigin, onDeleteWithFile, onRemoveRecordOnly
+        context, anchorView, taskTitle, originUrl, onOpenOrigin,
+        onPrioritize, resumableCount, onResumeAll, pausableCount, onPauseAll,
+        onDeleteWithFile, onRemoveRecordOnly
     )
 
     fun showDeleteDownloadTaskPopover(

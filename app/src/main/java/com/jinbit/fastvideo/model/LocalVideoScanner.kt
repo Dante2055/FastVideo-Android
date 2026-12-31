@@ -526,13 +526,39 @@ object LocalVideoScanner {
         } catch (_: Exception) {
         }
 
-        // 4. Silent file-existence verification (catches files deleted in system Gallery/File Manager even if FUSE skipped folder mtime bump)
+        // 4. Silent file-existence verification (catches files deleted or renamed even when FUSE skipped folder mtime bump)
         if (verifyFileExistence) {
+            val dirtyParentDirs = LinkedHashSet<String>()
             val iter = byCanonPath.entries.iterator()
             while (iter.hasNext()) {
                 val item = iter.next().value
                 if (!item.file.exists()) {
+                    val pCanon = parentCanonOf(item.file)
+                    if (pCanon.isNotEmpty()) {
+                        dirtyParentDirs.add(pCanon)
+                    }
                     iter.remove()
+                    changed = true
+                }
+            }
+            for (dirCanon in dirtyParentDirs) {
+                val dir = File(dirCanon)
+                if (!dir.exists() || !dir.isDirectory) continue
+                if (!includeHiddenAndNomedia && (dir.name.startsWith(".") || File(dir, ".nomedia").exists())) continue
+                val minB = if (dirCanon in fastVideoCanonDirs) 1L else MIN_EXTERNAL_VIDEO_BYTES
+                val folderLabel = formatFolderDisplayPath(dir, roots)
+                val names = dir.list() ?: continue
+                for (name in names) {
+                    if (name.isEmpty() || name.startsWith(".")) continue
+                    val dot = name.lastIndexOf('.')
+                    if (dot <= 0 || dot == name.length - 1) continue
+                    val ext = name.substring(dot + 1).lowercase(Locale.US)
+                    if (ext !in VIDEO_EXTS) continue
+                    val fCanon = "$dirCanon/$name"
+                    if (fCanon in byCanonPath) continue
+                    val f = File(dir, name)
+                    if (!f.isFile || f.length() < minB) continue
+                    byCanonPath[fCanon] = buildVideoItem(f, folderLabel, hint = null, durationFallback = durationFallback)
                     changed = true
                 }
             }

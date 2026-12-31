@@ -13,10 +13,12 @@ import android.graphics.Rect
 import android.graphics.Typeface
 import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
+import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.os.StatFs
+import android.provider.MediaStore
 import android.provider.Settings
 import android.text.Editable
 import android.text.TextUtils
@@ -389,7 +391,10 @@ class VideosViewController(
         forceExistenceVerify: Boolean,
         bypassThrottle: Boolean
     ) {
-        if (reloadJob?.isActive == true) return
+        if (reloadJob?.isActive == true) {
+            if (!bypassThrottle) return
+            reloadJob?.cancel()
+        }
         val now = System.currentTimeMillis()
         if (!bypassThrottle && now - lastIncrementalCheckAtMs < 1_500L) return
         val snap = activeSnapshot
@@ -1090,6 +1095,11 @@ class VideosViewController(
                 holder.bind(rows[position], showFolder, metaOnly = false)
             }
         }
+
+        override fun onViewRecycled(holder: VideoVH) {
+            holder.cancelThumbLoad()
+            super.onViewRecycled(holder)
+        }
     }
 
     private inner class VideoVH(val row: LinearLayout) : RecyclerView.ViewHolder(row) {
@@ -1175,6 +1185,11 @@ class VideosViewController(
             row.addView(thumbWrap, LinearLayout.LayoutParams(dp(132), dp(76)))
             row.addView(infoCol, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
             row.addView(btnMore)
+        }
+
+        fun cancelThumbLoad() {
+            thumbJob?.cancel()
+            thumbJob = null
         }
 
         fun bind(snap: VideoRowSnapshot, showFolderTag: Boolean, metaOnly: Boolean) {
@@ -1275,18 +1290,98 @@ class VideosViewController(
                 launchVideoWithCurrentScope(item)
             },
             onRename = { rawName ->
-                val newBase = StoragePaths.sanitizeFileName(rawName)
-                val dest = File(item.file.parentFile, "$newBase.${item.file.extension}")
+                val extSuffix = ".${item.file.extension}"
+                val trimmedRaw = rawName.trim().let { typed ->
+                    if (item.file.extension.isNotEmpty() && typed.endsWith(extSuffix, ignoreCase = true) && typed.length > extSuffix.length) {
+                        typed.substring(0, typed.length - extSuffix.length)
+                    } else {
+                        typed
+                    }
+                }
+                val newBase = StoragePaths.sanitizeFileName(trimmedRaw)
+                val oldPath = item.file.absolutePath
+                val oldBase = item.file.nameWithoutExtension
+                val parent = item.file.parentFile
+                val dest = File(parent, "$newBase.${item.file.extension}")
+                if (dest.absolutePath == oldPath) {
+                    return@showVideoItemActionsPopover
+                }
+                if (dest.exists() && !dest.absolutePath.equals(oldPath, ignoreCase = true)) {
+                    Toast.makeText(context, tr("同名视频已存在，请换个名称", "A file with this name already exists"), Toast.LENGTH_SHORT).show()
+                    return@showVideoItemActionsPopover
+                }
                 if (item.file.renameTo(dest)) {
+                    DownloadRepository.onLocalVideoRenamed(oldPath, dest)
+                    val scanPaths = ArrayList<String>(4).apply {
+                        add(oldPath)
+                        add(dest.absolutePath)
+                    }
+                    parent?.listFiles()?.forEach { sibling ->
+                        val ext = sibling.extension.lowercase(Locale.ROOT)
+                        if (sibling.isFile && (ext == "srt" || ext == "vtt" || ext == "ass" || ext == "ssa")) {
+                            val sibBase = sibling.nameWithoutExtension
+                            val renamedSub: File? = if (sibBase.equals(oldBase, ignoreCase = true)) {
+                                File(parent, "$newBase.${sibling.extension}")
+                            } else if (sibBase.startsWith(oldBase, ignoreCase = true) &&
+                                sibBase.length > oldBase.length &&
+                                (sibBase[oldBase.length] == '.' || sibBase[oldBase.length] == '_')
+                            ) {
+                                val langSuffix = sibBase.substring(oldBase.length)
+                                File(parent, "$newBase$langSuffix.${sibling.extension}")
+                            } else null
+                            if (renamedSub != null && !renamedSub.exists() && sibling.renameTo(renamedSub)) {
+                                scanPaths.add(sibling.absolutePath)
+                                scanPaths.add(renamedSub.absolutePath)
+                            }
+                        }
+                    }
+                    runCatching {
+                        MediaScannerConnection.scanFile(context, scanPaths.toTypedArray(), null, null)
+                    }
                     scheduleIncrementalReconcile(forceExistenceVerify = true, bypassThrottle = true)
                 } else {
                     Toast.makeText(context, tr("重命名失败", "Rename failed"), Toast.LENGTH_SHORT).show()
                 }
             },
             onDelete = {
-                val srt = File(item.file.parentFile, "${item.file.nameWithoutExtension}.srt")
-                if (srt.exists()) srt.delete()
-                if (item.file.delete()) {
+                val oldPath = item.file.absolutePath
+                val oldBase = item.file.nameWithoutExtension
+                val parent = item.file.parentFile
+                var deleted = item.file.delete()
+                if (!deleted && !item.file.exists()) {
+                    deleted = true
+                }
+                if (!deleted) {
+                    deleted = runCatching {
+                        val rowsDeleted = context.contentResolver.delete(
+                            MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
+                            "${MediaStore.MediaColumns.DATA} = ?",
+                            arrayOf(oldPath)
+                        )
+                        rowsDeleted > 0 && !item.file.exists()
+                    }.getOrDefault(false)
+                }
+                if (deleted) {
+                    DownloadRepository.clearResumePosition(oldPath)
+                    val scanPaths = ArrayList<String>(4).apply { add(oldPath) }
+                    parent?.listFiles()?.forEach { sibling ->
+                        val ext = sibling.extension.lowercase(Locale.ROOT)
+                        if (sibling.isFile && (ext == "srt" || ext == "vtt" || ext == "ass" || ext == "ssa")) {
+                            val sibBase = sibling.nameWithoutExtension
+                            if (sibBase.equals(oldBase, ignoreCase = true) ||
+                                (sibBase.startsWith(oldBase, ignoreCase = true) &&
+                                    sibBase.length > oldBase.length &&
+                                    (sibBase[oldBase.length] == '.' || sibBase[oldBase.length] == '_'))
+                            ) {
+                                if (sibling.delete()) {
+                                    scanPaths.add(sibling.absolutePath)
+                                }
+                            }
+                        }
+                    }
+                    runCatching {
+                        MediaScannerConnection.scanFile(context, scanPaths.toTypedArray(), null, null)
+                    }
                     Toast.makeText(context, tr("已删除并释放空间", "File deleted"), Toast.LENGTH_SHORT).show()
                     scheduleIncrementalReconcile(forceExistenceVerify = true, bypassThrottle = true)
                 } else {

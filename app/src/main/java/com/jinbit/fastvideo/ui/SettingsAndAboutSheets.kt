@@ -28,6 +28,7 @@ import android.widget.Toast
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
+import androidx.lifecycle.DefaultLifecycleObserver
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.lifecycleScope
 import com.jinbit.fastvideo.R
@@ -60,6 +61,9 @@ internal object SettingsAndAboutSheets {
         anchorView: View,
         sniffCount: Int,
         sniffSubtitle: String,
+        isWebPageActive: Boolean,
+        isDesktopSite: Boolean,
+        onDesktopSiteToggled: (Boolean) -> Unit,
         onOpenSniffSheet: () -> Unit,
         onOpenUrl: (String) -> Unit,
         onBookmarksChanged: () -> Unit,
@@ -118,6 +122,35 @@ internal object SettingsAndAboutSheets {
             col.addView(
                 buildSwitchRow(
                     context = context,
+                    iconKind = SheetIconKind.DESKTOP_MONITOR,
+                    iconTint = if (isDesktopSite) "#0284C7" else "#64748B",
+                    iconBg = if (isDesktopSite) "#E0F2FE" else "#F1F5F9",
+                    title = tr("电脑版网站", "Desktop Site"),
+                    subtitle = when {
+                        !isWebPageActive -> tr("先打开一个网页即可切换为电脑宽屏排版", "Open a webpage first to switch to PC view")
+                        isDesktopSite -> tr("已启用 1280px 电脑宽屏（该网站自动记忆）", "1280px PC view active (remembered for site)")
+                        else -> tr("模拟电脑浏览器并按宽屏缩放排版", "Request PC version with 1280px layout")
+                    },
+                    checked = isDesktopSite
+                ) { enabled ->
+                    if (!isWebPageActive) {
+                        Toast.makeText(
+                            context,
+                            tr("请先打开需要切换电脑版的网页", "Open a webpage first"),
+                            Toast.LENGTH_SHORT
+                        ).show()
+                        session.refreshCurrent()
+                    } else {
+                        session.dismiss()
+                        onDesktopSiteToggled(enabled)
+                    }
+                }
+            )
+            col.addView(buildDivider(context))
+
+            col.addView(
+                buildSwitchRow(
+                    context = context,
                     iconKind = SheetIconKind.SHIELD,
                     iconTint = "#18B368",
                     iconBg = "#E6F8EE",
@@ -152,6 +185,7 @@ internal object SettingsAndAboutSheets {
 
             val decLabel = if (DownloadRepository.isDefaultSoftwareDecoder()) tr("软解", "SW") else tr("硬解", "HW")
             val muxLabel = if (DownloadRepository.isStreamDirectMuxEnabled()) tr("流式直写", "Direct") else tr("合卷保断点", "Resumable")
+            val maxTasks = DownloadRepository.maxConcurrentDownloads.value
             val thCount = DownloadRepository.threadCount.value
             col.addView(
                 buildActionRow(
@@ -160,7 +194,7 @@ internal object SettingsAndAboutSheets {
                     iconTint = "#475569",
                     iconBg = "#F1F5F9",
                     title = tr("设置中心", "Settings"),
-                    subtitle = tr("${thCount}线程 · $muxLabel · $decLabel", "${thCount}T · $muxLabel · $decLabel"),
+                    subtitle = tr("队列${maxTasks} · ${thCount}线程 · $muxLabel · $decLabel", "Queue $maxTasks · ${thCount}T · $muxLabel · $decLabel"),
                     trailingValue = null
                 ) {
                     session.dismiss()
@@ -217,6 +251,7 @@ internal object SettingsAndAboutSheets {
         onLanguageChanged: () -> Unit = {},
         onOpenUrl: (String) -> Unit = {}
     ) {
+        if (!context.isUiContextAlive()) return
         val pageDialog = Dialog(context, R.style.Theme_FastVideo)
         pageDialog.requestWindowFeature(Window.FEATURE_NO_TITLE)
 
@@ -249,7 +284,7 @@ internal object SettingsAndAboutSheets {
             contentDescription = tr("关闭", "Close")
             isClickable = true
             isFocusable = true
-            setOnClickListener { pageDialog.dismiss() }
+            setOnClickListener { runCatching { if (pageDialog.isShowing) pageDialog.dismiss() } }
             addView(
                 ImageView(context).apply {
                     scaleType = ImageView.ScaleType.CENTER
@@ -286,6 +321,27 @@ internal object SettingsAndAboutSheets {
             // Section 1: Download Engine
             contentCol.addView(sectionHeader(context, tr("下载引擎", "Download Engine")))
             val dlCard = buildCardContainer(context)
+
+            val queueOpts = (1..10).toList()
+            val queueLabels = queueOpts.map { "$it" }
+            val curQueueIdx = (DownloadRepository.maxConcurrentDownloads.value - 1).coerceIn(0, queueOpts.lastIndex)
+            dlCard.addView(
+                buildSegmentedCapsuleRow(
+                    context = context,
+                    iconKind = SheetIconKind.QUEUE_LIST,
+                    iconTint = "#0284C7",
+                    iconBg = "#E0F2FE",
+                    title = tr("同时下载任务数", "Max Concurrent Downloads"),
+                    subtitle = tr("默认同时下载 5 个 · 超出自动排队等待（最多 10 个）", "Default 5 active tasks · excess queue automatically (max 10)"),
+                    options = queueLabels,
+                    initialIndex = curQueueIdx
+                ) { which ->
+                    val chosen = queueOpts[which]
+                    DownloadRepository.setMaxConcurrentDownloads(chosen)
+                    com.jinbit.fastvideo.download.DownloadService.onMaxConcurrentChanged(context, chosen)
+                }
+            )
+            dlCard.addView(buildDivider(context))
 
             val threadOpts = intArrayOf(1, 4, 8, 16, 24, 32)
             val threadLabels = threadOpts.map { "$it" }
@@ -519,7 +575,7 @@ internal object SettingsAndAboutSheets {
                         context = context,
                         anchorView = null,
                         onOpenUrl = { url ->
-                            pageDialog.dismiss()
+                            runCatching { if (pageDialog.isShowing) pageDialog.dismiss() }
                             onOpenUrl(url)
                         }
                     )
@@ -553,6 +609,16 @@ internal object SettingsAndAboutSheets {
             insets
         }
 
+        val lifecycleOwner = (context.findHostActivity() as? LifecycleOwner) ?: (context as? LifecycleOwner)
+        val destroyObserver = object : DefaultLifecycleObserver {
+            override fun onDestroy(owner: LifecycleOwner) {
+                runCatching { if (pageDialog.isShowing) pageDialog.dismiss() }
+            }
+        }
+        lifecycleOwner?.lifecycle?.addObserver(destroyObserver)
+        pageDialog.setOnDismissListener {
+            lifecycleOwner?.lifecycle?.removeObserver(destroyObserver)
+        }
         pageDialog.setContentView(root, ViewGroup.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         pageDialog.window?.let { win ->
             win.setLayout(MATCH_PARENT, MATCH_PARENT)
@@ -563,7 +629,11 @@ internal object SettingsAndAboutSheets {
                 isAppearanceLightNavigationBars = true
             }
         }
-        pageDialog.show()
+        if (context.isUiContextAlive()) {
+            runCatching { pageDialog.show() }
+        } else {
+            lifecycleOwner?.lifecycle?.removeObserver(destroyObserver)
+        }
     }
 
     fun showAboutPopover(

@@ -17,6 +17,7 @@ import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileOutputStream
+import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Shared thumbnail frame decoder, disk/memory cache warmer, and resolution badge styler
@@ -31,6 +32,7 @@ object VideoThumbLoader {
     )
 
     private val decodeSemaphore = Semaphore(3)
+    private val negativeProbeSizeByPath = ConcurrentHashMap<String, Long>()
 
     fun thumbDirOf(context: Context): File =
         File(context.cacheDir, "video_thumbs").apply { mkdirs() }
@@ -92,8 +94,26 @@ object VideoThumbLoader {
                 BitmapFactory.decodeFile(cacheFile.absolutePath)
             } else null
 
-            if (bitmap == null || (dur <= 0L && !hasFullMeta)) {
+            val alreadyFailedSameSize = negativeProbeSizeByPath[path] == item.sizeBytes
+            if (!alreadyFailedSameSize && (bitmap == null || (dur <= 0L && !hasFullMeta))) {
                 decodeSemaphore.withPermit {
+                    if (bitmap == null) {
+                        bitmap = VideoLibraryStore.sharedThumbCache.get(path)
+                            ?: if (cacheFile.exists() && cacheFile.length() > 0L) {
+                                BitmapFactory.decodeFile(cacheFile.absolutePath)
+                            } else null
+                    }
+                    val latestMeta = DownloadRepository.getCachedVideoMeta(path, item.sizeBytes)
+                    if (dur <= 0L && latestMeta != null && latestMeta.durationMs > 0L) {
+                        dur = latestMeta.durationMs
+                    }
+                    if (res.isBlank() && latestMeta != null && latestMeta.resolution.isNotBlank()) {
+                        res = latestMeta.resolution
+                    }
+                    val stillNeedsProbe = negativeProbeSizeByPath[path] != item.sizeBytes &&
+                        (bitmap == null || (dur <= 0L && (latestMeta == null || (latestMeta.durationMs <= 0L && latestMeta.resolution.isBlank()))))
+                    if (!stillNeedsProbe) return@withPermit
+
                     val mmr = MediaMetadataRetriever()
                     try {
                         mmr.setDataSource(path)
@@ -155,6 +175,12 @@ object VideoThumbLoader {
                     } catch (_: Exception) {
                     } finally {
                         try { mmr.release() } catch (_: Exception) {}
+                    }
+                    if (bitmap == null && dur <= 0L) {
+                        if (negativeProbeSizeByPath.size > 2048) {
+                            negativeProbeSizeByPath.clear()
+                        }
+                        negativeProbeSizeByPath[path] = item.sizeBytes
                     }
                 }
             }

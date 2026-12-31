@@ -1,7 +1,9 @@
 package com.jinbit.fastvideo.ui
 
+import android.app.Activity
 import android.app.Dialog
 import android.content.Context
+import android.content.ContextWrapper
 import android.content.res.ColorStateList
 import android.graphics.Canvas
 import android.graphics.Color
@@ -34,13 +36,31 @@ import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import androidx.appcompat.widget.SwitchCompat
+import androidx.lifecycle.DefaultLifecycleObserver
+import androidx.lifecycle.LifecycleOwner
+
+internal fun Context.findHostActivity(): Activity? {
+    var cur: Context? = this
+    var depth = 0
+    while (cur != null && depth++ < 12) {
+        if (cur is Activity) return cur
+        cur = (cur as? ContextWrapper)?.baseContext
+    }
+    return null
+}
+
+internal fun Context.isUiContextAlive(): Boolean {
+    val act = findHostActivity() ?: return true
+    return !act.isFinishing && !act.isDestroyed
+}
 
 internal enum class SheetIconKind {
     STAR, BOOKMARKS, SHIELD, BROOM, SETTINGS,
     THREADS, STREAM_MUX, SELF_HEAL, CHIP_DECODER, LOOP, SPEED_BOLT, FILTER, FOLDER,
     PIN_TOP, EDIT_PEN, DELETE_TRASH, DRAG_HANDLE, PLAY_TRIANGLE,
     HOME_TAB, PLUS, CLOSE_X, BACK_CHEVRON, FORWARD_CHEVRON, BACK_ARROW, CHECK_MARK,
-    INFO_CIRCLE, SHARE_NODES, GLOBE_LANG, UPDATE_SYNC, SNIFF_BULB
+    INFO_CIRCLE, SHARE_NODES, GLOBE_LANG, UPDATE_SYNC, SNIFF_BULB, DESKTOP_MONITOR,
+    QUEUE_LIST, PAUSE_BARS
 }
 
 internal class PopoverPage(
@@ -93,7 +113,7 @@ internal class PopoverSession(
             popped.runAndClearCleanup()
             renderCurrent()
         } else {
-            dialog.dismiss()
+            runCatching { if (dialog.isShowing) dialog.dismiss() }
         }
     }
 
@@ -106,7 +126,7 @@ internal class PopoverSession(
 
     fun dismiss() {
         hideKeyboard()
-        dialog.dismiss()
+        runCatching { if (dialog.isShowing) dialog.dismiss() }
     }
 
     private fun hideKeyboard() {
@@ -176,6 +196,7 @@ internal object PopoverHost {
         alignToAnchorRight: Boolean = false,
         initialBuilder: (PopoverSession) -> View
     ) {
+        if (!context.isUiContextAlive()) return
         val dialog = Dialog(context)
         dialog.requestWindowFeature(Window.FEATURE_NO_TITLE)
         dialog.setCanceledOnTouchOutside(true)
@@ -234,8 +255,18 @@ internal object PopoverHost {
         )
 
         val session = PopoverSession(context, dialog, cardOuter, yTop, availH)
+        val lifecycleOwner = (context.findHostActivity() as? LifecycleOwner) ?: (context as? LifecycleOwner)
+        val destroyObserver = object : DefaultLifecycleObserver {
+            override fun onDestroy(owner: LifecycleOwner) {
+                runCatching { if (dialog.isShowing) dialog.dismiss() }
+            }
+        }
+        lifecycleOwner?.lifecycle?.addObserver(destroyObserver)
         scrim.setOnClickListener { session.dismiss() }
-        dialog.setOnDismissListener { session.cleanupAllPages() }
+        dialog.setOnDismissListener {
+            lifecycleOwner?.lifecycle?.removeObserver(destroyObserver)
+            session.cleanupAllPages()
+        }
 
         dialog.setOnKeyListener { _, keyCode, event ->
             if (keyCode == KeyEvent.KEYCODE_BACK && event.action == KeyEvent.ACTION_UP && session.canPop) {
@@ -255,7 +286,12 @@ internal object PopoverHost {
         }
 
         session.push(initialWidthDp, hasTextInput = initialHasTextInput, builder = initialBuilder)
-        dialog.show()
+        if (context.isUiContextAlive()) {
+            runCatching { dialog.show() }
+        } else {
+            lifecycleOwner?.lifecycle?.removeObserver(destroyObserver)
+            session.cleanupAllPages()
+        }
     }
 
     fun buildPopoverHeader(
@@ -610,14 +646,16 @@ internal object PopoverHost {
             }
         }
 
+        val denseMode = options.size >= 8
         options.forEachIndexed { idx, label ->
             val pill = TextView(context).apply {
                 text = label
                 gravity = Gravity.CENTER
                 maxLines = 1
-                ellipsize = TextUtils.TruncateAt.END
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-                setPadding(dp(4, context), 0, dp(4, context), 0)
+                ellipsize = if (denseMode) null else TextUtils.TruncateAt.END
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, if (denseMode) 12.2f else 13f)
+                val hPad = dp(if (denseMode) 1 else 4, context)
+                setPadding(hPad, 0, hPad, 0)
                 isClickable = true
                 isFocusable = true
                 setOnClickListener {
@@ -632,7 +670,7 @@ internal object PopoverHost {
             track.addView(
                 pill,
                 LinearLayout.LayoutParams(0, dp(34, context), 1f).apply {
-                    if (idx > 0) leftMargin = dp(2, context)
+                    if (idx > 0) leftMargin = dp(if (denseMode) 1 else 2, context)
                 }
             )
         }
@@ -1167,6 +1205,28 @@ internal object PopoverHost {
                         canvas.drawLine(xRight, neckTop, xRight, neckBot, stroke)
                         canvas.drawLine(xLeft, neckBot, xRight, neckBot, stroke)
                         canvas.drawLine(cx - dpF(1.8f), cy + dpF(6.6f), cx + dpF(1.8f), cy + dpF(6.6f), stroke)
+                    }
+                    SheetIconKind.DESKTOP_MONITOR -> {
+                        val screenW = dpF(6.8f)
+                        val screenTop = cy - dpF(5.8f)
+                        val screenBot = cy + dpF(2.4f)
+                        rect.set(cx - screenW, screenTop, cx + screenW, screenBot)
+                        canvas.drawRoundRect(rect, dpF(1.6f), dpF(1.6f), stroke)
+                        canvas.drawLine(cx, screenBot, cx, cy + dpF(5.6f), stroke)
+                        canvas.drawLine(cx - dpF(3.6f), cy + dpF(5.6f), cx + dpF(3.6f), cy + dpF(5.6f), stroke)
+                    }
+                    SheetIconKind.QUEUE_LIST -> {
+                        for (dy in floatArrayOf(-4.4f, 0f, 4.4f)) {
+                            val y = cy + dpF(dy)
+                            canvas.drawCircle(cx - dpF(5.2f), y, dpF(1.15f), fill)
+                            canvas.drawLine(cx - dpF(2.2f), y, cx + dpF(6.0f), y, stroke)
+                        }
+                    }
+                    SheetIconKind.PAUSE_BARS -> {
+                        rect.set(cx - dpF(4.4f), cy - dpF(5.2f), cx - dpF(1.6f), cy + dpF(5.2f))
+                        canvas.drawRoundRect(rect, dpF(1.1f), dpF(1.1f), fill)
+                        rect.set(cx + dpF(1.6f), cy - dpF(5.2f), cx + dpF(4.4f), cy + dpF(5.2f))
+                        canvas.drawRoundRect(rect, dpF(1.1f), dpF(1.1f), fill)
                     }
                 }
             }

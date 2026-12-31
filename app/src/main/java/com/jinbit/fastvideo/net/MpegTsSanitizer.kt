@@ -15,11 +15,11 @@ object MpegTsSanitizer {
      * Returns 0 if already aligned at 0 or if data is not MPEG-TS (e.g., fMP4 / MP4 / M3U8).
      */
     fun findTsStartOffset(data: ByteArray, length: Int = data.size): Int {
-        if (length < TS_PACKET_SIZE * 2) return 0
-        if (data[0] == SYNC_BYTE && data[TS_PACKET_SIZE] == SYNC_BYTE) return 0
+        val cap = minOf(length, data.size)
+        if (cap < TS_PACKET_SIZE * 2) return 0
         // Do not strip #EXTM3U playlists or MP4/fMP4 ('ftyp' / 'styp' / 'moof' at offset 4)
         if (data[0] == '#'.code.toByte()) return 0
-        if (length >= 8) {
+        if (cap >= 8) {
             val box = String(data, 4, 4, Charsets.ISO_8859_1)
             if (box == "ftyp" || box == "styp" || box == "moof" || box == "mdat" ||
                 box == "sidx" || box == "emsg" || box == "moov" || box == "free"
@@ -27,17 +27,63 @@ object MpegTsSanitizer {
                 return 0
             }
         }
-        val maxScan = minOf(length - TS_PACKET_SIZE * 3, 8192)
-        if (maxScan < 1) return 0
-        for (i in 1..maxScan) {
-            if (data[i] == SYNC_BYTE &&
-                data[i + TS_PACKET_SIZE] == SYNC_BYTE &&
-                data[i + TS_PACKET_SIZE * 2] == SYNC_BYTE
-            ) {
-                return i
+        // Guard against disguised GIF headers ("GIF87a" / "GIF89a") whose leading 'G' == 0x47 == SYNC_BYTE!
+        val startsWithGifHeader = cap >= 6 &&
+            data[0] == 'G'.code.toByte() &&
+            data[1] == 'I'.code.toByte() &&
+            data[2] == 'F'.code.toByte() &&
+            data[3] == '8'.code.toByte() &&
+            (data[4] == '7'.code.toByte() || data[4] == '9'.code.toByte()) &&
+            data[5] == 'a'.code.toByte()
+
+        if (!startsWithGifHeader &&
+            data[0] == SYNC_BYTE &&
+            data[TS_PACKET_SIZE] == SYNC_BYTE &&
+            (cap < TS_PACKET_SIZE * 3 || data[TS_PACKET_SIZE * 2] == SYNC_BYTE)
+        ) {
+            return 0
+        }
+
+        if (cap >= TS_PACKET_SIZE * 3) {
+            val maxScan3 = minOf(cap - TS_PACKET_SIZE * 3, 8192)
+            for (i in 1..maxScan3) {
+                if (data[i] == SYNC_BYTE &&
+                    data[i + TS_PACKET_SIZE] == SYNC_BYTE &&
+                    data[i + TS_PACKET_SIZE * 2] == SYNC_BYTE
+                ) {
+                    return i
+                }
+            }
+        }
+        val maxScan2 = minOf(cap - TS_PACKET_SIZE * 2, 8192)
+        if (maxScan2 >= 1) {
+            for (i in 1..maxScan2) {
+                if (data[i] == SYNC_BYTE && data[i + TS_PACKET_SIZE] == SYNC_BYTE) {
+                    return i
+                }
             }
         }
         return 0
+    }
+
+    /**
+     * Trims any trailing `< 188`-byte partial packet or disguised tail padding on verified MPEG-TS
+     * payloads so concatenated 64-segment `.pack` runs and memory slices never lose 188-byte sync.
+     */
+    fun alignedSegmentLength(
+        data: ByteArray,
+        offset: Int,
+        rawLength: Int = data.size - offset,
+        isFmp4: Boolean = false,
+        isAudioOnly: Boolean = false
+    ): Int {
+        val avail = minOf(rawLength, data.size - offset).coerceAtLeast(0)
+        if (isFmp4 || isAudioOnly || avail < TS_PACKET_SIZE * 2) return avail
+        if (data[offset] == SYNC_BYTE && data[offset + TS_PACKET_SIZE] == SYNC_BYTE) {
+            val aligned = (avail / TS_PACKET_SIZE) * TS_PACKET_SIZE
+            if (aligned >= TS_PACKET_SIZE) return aligned
+        }
+        return avail
     }
 
     data class SegmentFirstPts(
@@ -49,15 +95,15 @@ object MpegTsSanitizer {
      * Parses raw 188-byte MPEG-TS packets starting at [offset] to extract the first Video PES PTS
      * and first Audio PES PTS in microseconds (from 33-bit 90kHz PTS).
      */
-    fun extractFirstPtsUs(data: ByteArray, offset: Int = 0, length: Int = data.size): SegmentFirstPts {
+    fun extractFirstPtsUs(data: ByteArray, offset: Int = 0, limit: Int = data.size): SegmentFirstPts {
         var pmtPid = -1
         val videoPids = HashSet<Int>()
         val audioPids = HashSet<Int>()
         var firstVideoPtsUs: Long? = null
         var firstAudioPtsUs: Long? = null
 
-        var pos = offset
-        val end = length - TS_PACKET_SIZE
+        var pos = offset.coerceAtLeast(0)
+        val end = minOf(limit, data.size) - TS_PACKET_SIZE
         while (pos <= end) {
             if (data[pos] != SYNC_BYTE) {
                 // Re-sync if needed
@@ -126,14 +172,18 @@ object MpegTsSanitizer {
                     }
                 }
             } else if (pusi && payloadPos + 14 <= pos + TS_PACKET_SIZE) {
-                // PES start code 00 00 01
+                // PES start code 00 00 01 + MPEG-2 PES optional header validation ('10' marker & header_data_length >= 5)
                 if (data[payloadPos] == 0.toByte() &&
                     data[payloadPos + 1] == 0.toByte() &&
                     data[payloadPos + 2] == 1.toByte()
                 ) {
                     val streamId = data[payloadPos + 3].toInt() and 0xFF
+                    val hasOptionalPesHeader = streamId != 0xBC && streamId != 0xBE && streamId != 0xBF &&
+                        streamId !in 0xF0..0xF2 && streamId != 0xF8 && streamId != 0xFF
+                    val flags1 = data[payloadPos + 6].toInt() and 0xFF
                     val flags2 = data[payloadPos + 7].toInt() and 0xFF
-                    val ptsFlag = (flags2 and 0x80) != 0
+                    val pesHdrLen = data[payloadPos + 8].toInt() and 0xFF
+                    val ptsFlag = hasOptionalPesHeader && ((flags1 and 0xC0) == 0x80) && ((flags2 and 0x80) != 0) && pesHdrLen >= 5
                     if (ptsFlag) {
                         val pts90k = parsePts33(data, payloadPos + 9)
                         val ptsUs = (pts90k * 1_000_000L) / 90_000L

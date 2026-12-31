@@ -338,53 +338,80 @@ internal object BookmarkSheets {
         onBookmarksChanged: () -> Unit
     ) {
         if (idx !in items.indices) return
-        val item = items[idx]
+        var trackedUrl = items[idx].url
+        var trackedTitle = items[idx].title
         openPopoverSession(context, anchorView, initialWidthDp = 300) { session ->
+            val liveItems = DownloadRepository.getBookmarks()
+            val liveIdx = liveItems.indexOfFirst { it.url == trackedUrl }
+                .takeIf { it >= 0 }
+                ?: liveItems.indexOfFirst { it.title == trackedTitle && it.url == trackedUrl }.takeIf { it >= 0 }
+            if (liveIdx == null) {
+                return@openPopoverSession LinearLayout(context).also {
+                    it.post { session.dismiss() }
+                }
+            }
+            val liveItem = liveItems[liveIdx]
+            trackedUrl = liveItem.url
+            trackedTitle = liveItem.title
+
             val outer = LinearLayout(context).apply {
                 orientation = LinearLayout.VERTICAL
                 setPadding(0, 0, 0, dp(8, context))
             }
-            outer.addView(buildPopoverHeader(context, session, title = item.title))
+            outer.addView(buildPopoverHeader(context, session, title = liveItem.title))
             outer.addView(View(context).apply {
                 setBackgroundColor(Color.parseColor("#F1F4F8"))
             }, LinearLayout.LayoutParams(MATCH_PARENT, dp(1, context)).apply {
                 bottomMargin = dp(4, context)
             })
 
-            if (idx > 0) {
+            if (liveIdx > 0) {
                 outer.addView(buildCompactMenuRow(context, SheetIconKind.PIN_TOP, "#18B368", "#E6F8EE", tr("置顶到第一位", "Pin to Top")) {
-                    val next = items.toMutableList()
-                    val moved = next.removeAt(idx)
-                    next.add(0, moved)
-                    DownloadRepository.saveBookmarks(next)
-                    onBookmarksChanged()
-                    Toast.makeText(context, tr("已置顶：${item.title}", "Pinned: ${item.title}"), Toast.LENGTH_SHORT).show()
+                    val cur = DownloadRepository.getBookmarks().toMutableList()
+                    val pos = cur.indexOfFirst { it.url == trackedUrl }
+                    if (pos > 0) {
+                        val moved = cur.removeAt(pos)
+                        cur.add(0, moved)
+                        DownloadRepository.saveBookmarks(cur)
+                        onBookmarksChanged()
+                        Toast.makeText(context, tr("已置顶：${moved.title}", "Pinned: ${moved.title}"), Toast.LENGTH_SHORT).show()
+                    }
                     session.dismiss()
                 })
                 outer.addView(buildCompactMenuRow(context, SheetIconKind.BACK_CHEVRON, "#3B82F6", "#DBEAFE", tr("前移一位", "Move Left")) {
-                    val next = items.toMutableList()
-                    Collections.swap(next, idx, idx - 1)
-                    DownloadRepository.saveBookmarks(next)
-                    onBookmarksChanged()
+                    val cur = DownloadRepository.getBookmarks().toMutableList()
+                    val pos = cur.indexOfFirst { it.url == trackedUrl }
+                    if (pos > 0) {
+                        Collections.swap(cur, pos, pos - 1)
+                        DownloadRepository.saveBookmarks(cur)
+                        onBookmarksChanged()
+                    }
                     session.dismiss()
                 })
             }
-            if (idx < items.lastIndex) {
+            if (liveIdx < liveItems.lastIndex) {
                 outer.addView(buildCompactMenuRow(context, SheetIconKind.FORWARD_CHEVRON, "#3B82F6", "#DBEAFE", tr("后移一位", "Move Right")) {
-                    val next = items.toMutableList()
-                    Collections.swap(next, idx, idx + 1)
-                    DownloadRepository.saveBookmarks(next)
-                    onBookmarksChanged()
+                    val cur = DownloadRepository.getBookmarks().toMutableList()
+                    val pos = cur.indexOfFirst { it.url == trackedUrl }
+                    if (pos in 0 until cur.lastIndex) {
+                        Collections.swap(cur, pos, pos + 1)
+                        DownloadRepository.saveBookmarks(cur)
+                        onBookmarksChanged()
+                    }
                     session.dismiss()
                 })
             }
 
             outer.addView(buildCompactMenuRow(context, SheetIconKind.EDIT_PEN, "#475569", "#F1F5F9", tr("编辑名称或网址", "Edit Bookmark")) {
                 session.push(344, hasTextInput = true) { sub ->
-                    buildEditBookmarkView(sub, item) { updated ->
+                    buildEditBookmarkView(sub, liveItem) { updated ->
                         val cur = DownloadRepository.getBookmarks().toMutableList()
-                        if (idx in cur.indices) {
-                            cur[idx] = updated
+                        val pos = cur.indexOfFirst { it.url == trackedUrl }.takeIf { it >= 0 }
+                            ?: liveIdx.takeIf { it in cur.indices }
+                        if (pos != null) {
+                            cur[pos] = updated
+                            trackedUrl = updated.url
+                            trackedTitle = updated.title
                             DownloadRepository.saveBookmarks(cur)
                             onBookmarksChanged()
                         }
@@ -404,15 +431,16 @@ internal object BookmarkSheets {
                     buildConfirmView(
                         session = sub,
                         title = tr("删除书签", "Delete Bookmark"),
-                        message = tr("确定要删除书签「${item.title}」吗？", "Delete bookmark \"${item.title}\"?"),
+                        message = tr("确定要删除书签「${liveItem.title}」吗？", "Delete bookmark \"${liveItem.title}\"?"),
                         confirmLabel = tr("删除", "Delete")
                     ) {
                         val cur = DownloadRepository.getBookmarks().toMutableList()
-                        if (idx in cur.indices) {
-                            cur.removeAt(idx)
+                        val pos = cur.indexOfFirst { it.url == trackedUrl }
+                        if (pos in cur.indices) {
+                            cur.removeAt(pos)
                             DownloadRepository.saveBookmarks(cur)
                             onBookmarksChanged()
-                            Toast.makeText(context, tr("已删除：${item.title}", "Deleted: ${item.title}"), Toast.LENGTH_SHORT).show()
+                            Toast.makeText(context, tr("已删除：${liveItem.title}", "Deleted: ${liveItem.title}"), Toast.LENGTH_SHORT).show()
                         }
                         sub.dismiss()
                     }

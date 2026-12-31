@@ -51,11 +51,13 @@ import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
+import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.media3.common.Format
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
+import androidx.media3.common.Tracks
 import androidx.media3.common.VideoSize
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.datasource.DefaultDataSource
@@ -82,6 +84,7 @@ import com.jinbit.fastvideo.model.StoragePaths
 import com.jinbit.fastvideo.model.VideoLibraryStore
 import com.jinbit.fastvideo.net.StreamingMediaSupport
 import com.jinbit.fastvideo.sniffer.HlsSniffer
+import com.jinbit.fastvideo.subtitle.SubtitleTrackSpec
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
@@ -102,6 +105,7 @@ class PlayerActivity : AppCompatActivity() {
     private lateinit var topBar: LinearLayout
     private lateinit var topActionRow: LinearLayout
     private lateinit var statusCluster: PlayerStatusCluster
+    private lateinit var subtitleController: PlayerSubtitleController
     private lateinit var bottomBar: LinearLayout
     private lateinit var tvTitle: TextView
     private lateinit var tvModeBadge: TextView
@@ -178,6 +182,7 @@ class PlayerActivity : AppCompatActivity() {
     private var currentAudioUriStr: String? = null
     private var currentIsHls: Boolean = false
     private var currentHeaders: Map<String, String> = emptyMap()
+    private var currentOnlineSubtitles: List<SubtitleTrackSpec> = emptyList()
     private var useSoftwareDecoder: Boolean = false
     private var activeDecoderName: String = ""
 
@@ -209,6 +214,7 @@ class PlayerActivity : AppCompatActivity() {
         if (player?.isPlaying == true &&
             !isUserSeeking &&
             speedScrim.visibility != View.VISIBLE &&
+            !(::subtitleController.isInitialized && subtitleController.isMenuVisible) &&
             playlistScrim.visibility != View.VISIBLE
         ) {
             setControlsVisible(false)
@@ -279,6 +285,7 @@ class PlayerActivity : AppCompatActivity() {
 
         val headers = parseHeadersJson(intent.getStringExtra(EXTRA_HEADERS_JSON))
         val rawAudioUri = intent.getStringExtra(EXTRA_AUDIO_URI)?.trim()?.takeIf { it.isNotBlank() }
+        currentOnlineSubtitles = SubtitleTrackSpec.fromJsonArrayString(intent.getStringExtra(EXTRA_SUBTITLES_JSON))
         currentUriStr = uriStr
         currentAudioUriStr = rawAudioUri?.let { HlsSniffer.sanitizeLegacyStreamUrl(it) }
         currentIsHls = isHls
@@ -292,14 +299,22 @@ class PlayerActivity : AppCompatActivity() {
         }
 
         buildPlayerUi(title)
+        subtitleController.setExternalOnlineSubtitles(currentOnlineSubtitles)
         updateOrientationLayout(resources.configuration.orientation)
         initExoPlayer(uriStr, isHls, headers, overrideStartPosMs = null, playImmediately = true)
-        loadPlaylistAsync()
+        if (isLocalFile && currentLocalPath.isNotBlank()) {
+            loadPlaylistAsync()
+        }
 
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
                 if (::playlistScrim.isInitialized && playlistScrim.visibility == View.VISIBLE) {
                     closePlaylistDrawer()
+                    return
+                }
+                if (::subtitleController.isInitialized && subtitleController.isMenuVisible) {
+                    subtitleController.hideMenu()
+                    scheduleAutoHide()
                     return
                 }
                 if (::speedScrim.isInitialized && speedScrim.visibility == View.VISIBLE) {
@@ -428,9 +443,22 @@ class PlayerActivity : AppCompatActivity() {
             ellipsize = TextUtils.TruncateAt.END
             setPadding(dp(10), 0, dp(10), 0)
         }
+        subtitleController = PlayerSubtitleController(
+            context = this,
+            playerView = playerView,
+            onFlashHud = { msg -> flashHud(msg) },
+            onCancelAutoHide = {
+                speedScrim.visibility = View.GONE
+                mainHandler.removeCallbacks(autoHideRunnable)
+            },
+            onScheduleAutoHide = { scheduleAutoHide() }
+        )
         btnSpeed = pillButton(tr("倍速 1x", "Speed 1x")).apply {
             background = roundedStrokeBg("#B8101815", "#22E58A", 16f, dp(1))
-            setOnClickListener { toggleSpeedMenu() }
+            setOnClickListener {
+                subtitleController.hideMenu()
+                toggleSpeedMenu()
+            }
         }
         btnDecoder = pillButton(tr("硬解", "HW")) { toggleDecoderMode() }
         syncDecoderBtnUi()
@@ -442,6 +470,10 @@ class PlayerActivity : AppCompatActivity() {
         topActionRow.addView(btnBack)
         topActionRow.addView(tvModeBadge, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { leftMargin = dp(8) })
         topActionRow.addView(tvTitle, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
+        topActionRow.addView(
+            subtitleController.buttonView,
+            LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { rightMargin = dp(6) }
+        )
         topActionRow.addView(btnSpeed)
         topActionRow.addView(btnDecoder, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { leftMargin = dp(6) })
         topActionRow.addView(btnRatio, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { leftMargin = dp(6) })
@@ -457,11 +489,12 @@ class PlayerActivity : AppCompatActivity() {
         btnLock = pillButton("🔓") {
             isLocked = !isLocked
             speedScrim.visibility = View.GONE
+            subtitleController.hideMenu()
             if (isLocked) closePlaylistDrawer(showControlsAfter = false)
             btnLock.text = if (isLocked) tr("🔒 已锁屏", "🔒 Locked") else "🔓"
             topBar.visibility = if (isLocked) View.GONE else View.VISIBLE
             bottomBar.visibility = if (isLocked) View.GONE else View.VISIBLE
-            btnPlaylist.visibility = if (isLocked) View.GONE else View.VISIBLE
+            btnPlaylist.visibility = if (isLocked || !isLocalFile) View.GONE else View.VISIBLE
         }
         controlsRoot.addView(
             btnLock,
@@ -473,6 +506,7 @@ class PlayerActivity : AppCompatActivity() {
         btnPlaylist = pillButton(tr("☰ 列表", "☰ List")).apply {
             background = roundedStrokeBg("#7A1C2228", "#55FFFFFF", 18f, dp(1))
             setPadding(dp(13), dp(8), dp(13), dp(8))
+            visibility = if (isLocalFile) View.VISIBLE else View.GONE
             setOnClickListener { openPlaylistDrawer() }
         }
         controlsRoot.addView(
@@ -638,6 +672,7 @@ class PlayerActivity : AppCompatActivity() {
             }
         )
         controlsRoot.addView(speedScrim, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+        controlsRoot.addView(subtitleController.menuScrimView, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
 
         root.addView(controlsRoot, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
 
@@ -690,6 +725,10 @@ class PlayerActivity : AppCompatActivity() {
                 topMargin = effectiveActionTop + dp(40)
                 rightMargin = safeRight + if (isPortrait) dp(12) else dp(56)
             }
+            (subtitleController.menuScrimView.getChildAt(0)?.layoutParams as? FrameLayout.LayoutParams)?.apply {
+                topMargin = effectiveActionTop + dp(40)
+                rightMargin = safeRight + if (isPortrait) dp(36) else dp(110)
+            }
             updatePlaylistPanelBounds(isPortrait, effectiveActionTop, safeRight, safeBottom)
             insets
         }
@@ -707,6 +746,9 @@ class PlayerActivity : AppCompatActivity() {
             val padH = if (isPortrait) dp(9) else dp(11)
             for (b in listOf(btnBack, btnSpeed, btnDecoder, btnRatio)) {
                 b.setPadding(padH, dp(6), padH, dp(6))
+            }
+            if (::subtitleController.isInitialized) {
+                subtitleController.updateOrientationPadding(isPortrait)
             }
         }
         if (quickJumpBtns.isNotEmpty()) {
@@ -1098,16 +1140,24 @@ class PlayerActivity : AppCompatActivity() {
         exo.volume = 1.0f
         player = exo
         playerView.player = exo
+        if (!announceCodecOnReady) {
+            subtitleController.resetForNewMediaItem()
+        }
+        subtitleController.bindPlayer(exo)
 
         val uri = if (uriStr.startsWith("/")) Uri.fromFile(File(uriStr)) else Uri.parse(uriStr)
         val mediaItem = MediaItem.fromUri(uri)
+        val localFileObj = if (isLocalFile) {
+            if (currentLocalPath.startsWith("/")) File(currentLocalPath) else LocalVideoScanner.resolveRealFileFromUri(this, uriStr)
+        } else null
+        val onlineDsFactory = if (!isLocalFile) StreamingMediaSupport.buildDataSourceFactory(headers) else null
 
         val progressiveExtractors = StreamingMediaSupport.buildProgressiveExtractorsFactory()
-        val mediaSource = if (isLocalFile) {
+        val baseMediaSource = if (isLocalFile) {
             ProgressiveMediaSource.Factory(DefaultDataSource.Factory(this), progressiveExtractors)
                 .createMediaSource(mediaItem)
         } else if (isHls) {
-            val hlsFactory = HlsMediaSource.Factory(StreamingMediaSupport.buildDataSourceFactory(headers))
+            val hlsFactory = HlsMediaSource.Factory(onlineDsFactory!!)
                 .setExtractorFactory(StreamingMediaSupport.buildHlsExtractorFactory())
                 .setAllowChunklessPreparation(true)
             val videoSource = hlsFactory.createMediaSource(mediaItem)
@@ -1119,9 +1169,16 @@ class PlayerActivity : AppCompatActivity() {
                 videoSource
             }
         } else {
-            ProgressiveMediaSource.Factory(StreamingMediaSupport.buildDataSourceFactory(headers), progressiveExtractors)
+            ProgressiveMediaSource.Factory(onlineDsFactory!!, progressiveExtractors)
                 .createMediaSource(mediaItem)
         }
+        val mediaSource = subtitleController.attachSubtitlesToMediaSource(
+            baseMediaSource = baseMediaSource,
+            isLocalFile = isLocalFile,
+            localFile = localFileObj,
+            onlineDataSourceFactory = onlineDsFactory,
+            isHlsBase = isHls
+        )
 
         exo.addAnalyticsListener(object : AnalyticsListener {
             override fun onVideoDecoderInitialized(
@@ -1160,7 +1217,12 @@ class PlayerActivity : AppCompatActivity() {
                     when (playLoopMode) {
                         PlayLoopMode.SINGLE_LOOP -> {
                             exo.seekTo(0L)
-                            applyEffectiveSpeed(normalSpeed)
+                            val targetSpd = if (isLongPressSpeed) {
+                                DownloadRepository.getLongPressSpeed().toFloat()
+                            } else {
+                                normalSpeed
+                            }
+                            applyEffectiveSpeed(targetSpd)
                             exo.playWhenReady = true
                             exo.play()
                             val spdNote = if (normalSpeed > 1.01f) " · ${normalSpeed.toInt()}x" else ""
@@ -1168,12 +1230,17 @@ class PlayerActivity : AppCompatActivity() {
                             return
                         }
                         PlayLoopMode.LIST_LOOP, PlayLoopMode.SHUFFLE_LOOP -> {
-                            if (playlistItems.size > 1) {
+                            if (isLocalFile && playlistItems.size > 1) {
                                 playNextInPlaylist(manual = false)
                                 return
-                            } else if (playlistItems.size == 1) {
+                            } else if (isLocalFile && playlistItems.size == 1) {
                                 exo.seekTo(0L)
-                                applyEffectiveSpeed(normalSpeed)
+                                val targetSpd = if (isLongPressSpeed) {
+                                    DownloadRepository.getLongPressSpeed().toFloat()
+                                } else {
+                                    normalSpeed
+                                }
+                                applyEffectiveSpeed(targetSpd)
                                 exo.playWhenReady = true
                                 exo.play()
                                 return
@@ -1188,6 +1255,10 @@ class PlayerActivity : AppCompatActivity() {
             override fun onIsPlayingChanged(isPlaying: Boolean) {
                 updatePlayPauseLabel()
                 if (isPlaying) scheduleAutoHide()
+            }
+
+            override fun onTracksChanged(tracks: Tracks) {
+                subtitleController.onTracksChanged(exo, tracks)
             }
 
             override fun onVideoSizeChanged(videoSize: VideoSize) {
@@ -1209,8 +1280,14 @@ class PlayerActivity : AppCompatActivity() {
                 if (!isLocalFile && !autoRetriedOnce) {
                     autoRetriedOnce = true
                     mainHandler.postDelayed({
-                        exo.prepare()
-                        exo.play()
+                        if (!isFinishing &&
+                            !isDestroyed &&
+                            player === exo &&
+                            lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED)
+                        ) {
+                            exo.prepare()
+                            exo.play()
+                        }
                     }, 600L)
                     return
                 }
@@ -1477,7 +1554,7 @@ class PlayerActivity : AppCompatActivity() {
             }
             topBar.visibility = if (isLocked) View.GONE else View.VISIBLE
             bottomBar.visibility = if (isLocked) View.GONE else View.VISIBLE
-            btnPlaylist.visibility = if (isLocked) View.GONE else View.VISIBLE
+            btnPlaylist.visibility = if (isLocked || !isLocalFile) View.GONE else View.VISIBLE
             scheduleAutoHide()
         } else {
             mainHandler.removeCallbacks(autoHideRunnable)
@@ -1785,6 +1862,7 @@ class PlayerActivity : AppCompatActivity() {
     }
 
     private fun openPlaylistDrawer() {
+        if (!isLocalFile) return
         if (allLocalVideos.isEmpty()) {
             loadPlaylistAsync(openWhenLoaded = true)
             return
@@ -1984,6 +2062,12 @@ class PlayerActivity : AppCompatActivity() {
     }
 
     private fun syncPlaylistCountAndHeaderUi(knownCurIdx: Int? = null) {
+        if (!isLocalFile) {
+            if (::btnPlaylist.isInitialized) btnPlaylist.visibility = View.GONE
+            if (::btnPrevVideo.isInitialized) btnPrevVideo.visibility = View.GONE
+            if (::btnNextVideo.isInitialized) btnNextVideo.visibility = View.GONE
+            return
+        }
         val curIdx = knownCurIdx ?: currentPlaylistIndex()
         val total = playlistItems.size
         if (::btnPlaylist.isInitialized) {
@@ -2153,10 +2237,19 @@ class PlayerActivity : AppCompatActivity() {
                 playImmediately = true
             )
         } else {
-            val mediaSource = ProgressiveMediaSource.Factory(
+            subtitleController.setExternalOnlineSubtitles(emptyList())
+            subtitleController.resetForNewMediaItem(oldPlayer)
+            val baseSource = ProgressiveMediaSource.Factory(
                 DefaultDataSource.Factory(this),
                 StreamingMediaSupport.buildProgressiveExtractorsFactory()
             ).createMediaSource(MediaItem.fromUri(Uri.fromFile(item.file)))
+            val mediaSource = subtitleController.attachSubtitlesToMediaSource(
+                baseMediaSource = baseSource,
+                isLocalFile = true,
+                localFile = item.file,
+                onlineDataSourceFactory = null,
+                isHlsBase = false
+            )
             oldPlayer.setMediaSource(mediaSource)
             oldPlayer.seekTo(startMs)
             oldPlayer.prepare()
@@ -2644,6 +2737,7 @@ class PlayerActivity : AppCompatActivity() {
         const val EXTRA_IS_HLS = "extra_is_hls"
         const val EXTRA_IS_LOCAL = "extra_is_local"
         const val EXTRA_HEADERS_JSON = "extra_headers_json"
+        const val EXTRA_SUBTITLES_JSON = "extra_subtitles_json"
         const val EXTRA_PLAYLIST_MODE = "extra_playlist_mode"
         const val EXTRA_PLAYLIST_FOLDER = "extra_playlist_folder"
 
@@ -2658,11 +2752,13 @@ class PlayerActivity : AppCompatActivity() {
             audioUrl: String? = null,
             title: String,
             isHls: Boolean,
-            headers: Map<String, String>
+            headers: Map<String, String>,
+            subtitles: List<SubtitleTrackSpec> = emptyList()
         ) {
             val hdrJson = JSONObject().apply {
                 headers.forEach { (k, v) -> put(k, v) }
             }.toString()
+            val subJson = SubtitleTrackSpec.toJsonArrayString(subtitles)
             context.startActivity(
                 Intent(context, PlayerActivity::class.java).apply {
                     putExtra(EXTRA_URI, url)
@@ -2673,6 +2769,9 @@ class PlayerActivity : AppCompatActivity() {
                     putExtra(EXTRA_IS_HLS, isHls)
                     putExtra(EXTRA_IS_LOCAL, false)
                     putExtra(EXTRA_HEADERS_JSON, hdrJson)
+                    if (subJson.isNotEmpty()) {
+                        putExtra(EXTRA_SUBTITLES_JSON, subJson)
+                    }
                 }
             )
         }

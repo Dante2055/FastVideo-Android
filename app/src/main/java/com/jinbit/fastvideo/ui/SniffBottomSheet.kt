@@ -30,6 +30,8 @@ import android.widget.TextView
 import android.widget.Toast
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
+import androidx.lifecycle.DefaultLifecycleObserver
+import androidx.lifecycle.LifecycleOwner
 import com.google.android.material.bottomsheet.BottomSheetBehavior
 import com.google.android.material.bottomsheet.BottomSheetDialog
 import com.jinbit.fastvideo.R
@@ -40,6 +42,9 @@ import com.jinbit.fastvideo.model.MediaVariant
 import com.jinbit.fastvideo.model.SniffedMediaGroup
 import com.jinbit.fastvideo.model.StoragePaths
 import com.jinbit.fastvideo.net.HttpClients
+import com.jinbit.fastvideo.sniffer.HlsSniffer
+import com.jinbit.fastvideo.subtitle.SubtitleDownloader
+import com.jinbit.fastvideo.subtitle.SubtitleTrackSpec
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -54,7 +59,9 @@ class SniffBottomSheet(
     private val groupsProvider: () -> List<SniffedMediaGroup>,
     private val onBeforePlay: () -> Unit,
     private val onDownloadEnqueued: () -> Unit,
-    private val onDismissed: (SniffBottomSheet) -> Unit = {}
+    private val onRenameGroup: (String, String) -> Unit = { _, _ -> },
+    private val onDismissed: (SniffBottomSheet) -> Unit = {},
+    private val isEncryptedPageProvider: () -> Boolean = { false }
 ) {
     private var dialog: BottomSheetDialog? = null
     private var rootContainer: LinearLayout? = null
@@ -62,12 +69,24 @@ class SniffBottomSheet(
     private var selectedGroupId: String? = null
     private var userManuallySelectedGroup: Boolean = false
     private var selectedVariantIndex: Int = 0
+    // -1 = embed ALL detected subtitle tracks (default); -2 = do NOT download subtitles; >= 0 = embed single track index
+    private val subtitleChoiceByGroupId = HashMap<String, Int>()
     private val uiScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
 
     fun show() {
+        if (!context.isUiContextAlive()) {
+            uiScope.cancel()
+            onDismissed(this)
+            return
+        }
         val groups = groupsProvider()
         if (groups.isEmpty()) {
-            Toast.makeText(context, tr("当前页面暂未嗅探到视频，请先点击网页播放按钮触发加载", "No video detected yet · Tap play on the webpage first"), Toast.LENGTH_SHORT).show()
+            val msg = if (isEncryptedPageProvider()) {
+                tr("当前视频受站点加密保护，暂不支持嗅探下载", "This video is encrypted by the site and cannot be downloaded")
+            } else {
+                tr("当前页面暂未嗅探到视频，请先点击网页播放按钮触发加载", "No video detected yet · Tap play on the webpage first")
+            }
+            Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
             uiScope.cancel()
             onDismissed(this)
             return
@@ -79,6 +98,13 @@ class SniffBottomSheet(
 
         val sheetDialog = BottomSheetDialog(context, R.style.SniffBottomSheetDialog)
         dialog = sheetDialog
+        val lifecycleOwner = (context.findHostActivity() as? LifecycleOwner) ?: (context as? LifecycleOwner)
+        val destroyObserver = object : DefaultLifecycleObserver {
+            override fun onDestroy(owner: LifecycleOwner) {
+                dismissQuietly()
+            }
+        }
+        lifecycleOwner?.lifecycle?.addObserver(destroyObserver)
 
         val container = LinearLayout(context).apply {
             orientation = LinearLayout.VERTICAL
@@ -96,6 +122,7 @@ class SniffBottomSheet(
         renderInto(container)
         sheetDialog.setContentView(container)
         sheetDialog.setOnDismissListener {
+            lifecycleOwner?.lifecycle?.removeObserver(destroyObserver)
             uiScope.cancel()
             rootContainer = null
             onDismissed(this)
@@ -108,12 +135,20 @@ class SniffBottomSheet(
                 BottomSheetBehavior.from(bottomSheet).state = BottomSheetBehavior.STATE_EXPANDED
             }
         }
-        sheetDialog.show()
+        if (context.isUiContextAlive()) {
+            runCatching { sheetDialog.show() }
+        } else {
+            lifecycleOwner?.lifecycle?.removeObserver(destroyObserver)
+            uiScope.cancel()
+            onDismissed(this)
+        }
     }
 
     fun dismissQuietly() {
         try {
-            dialog?.dismiss()
+            if (dialog?.isShowing == true) {
+                dialog?.dismiss()
+            }
         } catch (_: Exception) {
         }
     }
@@ -167,8 +202,11 @@ class SniffBottomSheet(
         groupIndex = groupIndex.coerceIn(0, groups.lastIndex)
         val group = groups[groupIndex]
         selectedGroupId = group.id
-        if (group.variants.isEmpty()) return
-        selectedVariantIndex = selectedVariantIndex.coerceIn(0, group.variants.lastIndex)
+        val variants = group.variants.toList()
+        val subtitles = group.subtitles.toList()
+        if (variants.isEmpty()) return
+        selectedVariantIndex = selectedVariantIndex.coerceIn(0, variants.lastIndex)
+        val selectedVariant = variants[selectedVariantIndex]
 
         // 1. Header Row: 网络 + Custom Vector Wi-Fi icon (no broken emoji glyph!) + multi-stream switcher
         val headerRow = LinearLayout(context).apply {
@@ -246,7 +284,7 @@ class SniffBottomSheet(
             isClickable = true
             isFocusable = true
             setOnClickListener {
-                triggerSmartPlay(group, group.variants[selectedVariantIndex])
+                triggerSmartPlay(group, selectedVariant)
             }
         }
         val ivCover = ImageView(context).apply {
@@ -293,14 +331,15 @@ class SniffBottomSheet(
         mediaRow.addView(tvTitle, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
         container.addView(mediaRow)
 
-        // 3. 3-Column Resolution Grid inside ScrollView
-        val scroll = ScrollView(context)
+        // 3. 3-Column Resolution Grid inside CappedScrollView (never clips CC row or bottom action bar!)
+        val maxGridHeight = (context.resources.displayMetrics.heightPixels * 0.36f).toInt().coerceAtLeast(dp(136))
+        val scroll = CappedScrollView(context, maxGridHeight)
         val grid = GridLayout(context).apply {
             columnCount = 3
             setPadding(dp(14), dp(4), dp(14), dp(12))
         }
 
-        group.variants.forEachIndexed { index, variant ->
+        variants.forEachIndexed { index, variant ->
             val isSelected = index == selectedVariantIndex
             val existingFile = StoragePaths.findExistingDownloadedFile(group.displayTitle, variant.label)
             val isDownloaded = existingFile != null
@@ -319,6 +358,7 @@ class SniffBottomSheet(
                     roundedStrokeBg("#FFFFFF", "#DCE1E7", 10f, dp(1))
                 }
                 setOnClickListener {
+                    userManuallySelectedGroup = true
                     selectedVariantIndex = index
                     renderInto(container)
                 }
@@ -384,7 +424,59 @@ class SniffBottomSheet(
         }
 
         scroll.addView(grid, ViewGroup.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
-        container.addView(scroll, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT).apply { weight = 0f })
+        container.addView(scroll, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+
+        if (subtitles.isNotEmpty()) {
+            val orderedSubs = SubtitleTrackSpec.sortPreferredFirst(subtitles)
+            val rawChoice = subtitleChoiceByGroupId[group.id] ?: SUB_CHOICE_ALL
+            val effectiveChoice = when {
+                rawChoice == SUB_CHOICE_NONE -> SUB_CHOICE_NONE
+                orderedSubs.size == 1 -> 0
+                rawChoice in orderedSubs.indices -> rawChoice
+                else -> SUB_CHOICE_ALL
+            }
+
+            val subRow = LinearLayout(context).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(20), dp(0), dp(20), dp(12))
+            }
+
+            val bestLabel = orderedSubs.first().displayLabel(preferEnglishUi = tr("zh", "en") == "en")
+            val capsuleText = when {
+                effectiveChoice == SUB_CHOICE_NONE ->
+                    tr("CC 字幕：不下载字幕 ▾", "CC Subtitles: None ▾")
+                orderedSubs.size == 1 ->
+                    tr("CC 字幕：$bestLabel（内封 MP4）▾", "CC: $bestLabel (Embed MP4) ▾")
+                effectiveChoice == SUB_CHOICE_ALL ->
+                    tr("CC 字幕：$bestLabel 等 ${orderedSubs.size} 语全封入 ▾", "CC: $bestLabel +${orderedSubs.size - 1} (Embed All) ▾")
+                else -> {
+                    val chosenLabel = orderedSubs[effectiveChoice].displayLabel(preferEnglishUi = tr("zh", "en") == "en")
+                    tr("CC 字幕：仅封入 $chosenLabel ▾", "CC: Embed $chosenLabel ▾")
+                }
+            }
+            val subEnabled = effectiveChoice != SUB_CHOICE_NONE
+            val subCapsule = TextView(context).apply {
+                text = capsuleText
+                setTextColor(Color.parseColor(if (subEnabled) "#138A4E" else "#7A828A"))
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+                typeface = Typeface.DEFAULT_BOLD
+                setPadding(dp(12), dp(6), dp(12), dp(6))
+                background = if (subEnabled) {
+                    roundedStrokeBg("#EDFBF3", "#18B368", 14f, dp(1))
+                } else {
+                    roundedStrokeBg("#F4F6F8", "#D5DCE3", 14f, dp(1))
+                }
+                setOnClickListener {
+                    userManuallySelectedGroup = true
+                    showSubtitleChoicePopover(this, group, orderedSubs, effectiveChoice) {
+                        renderInto(container)
+                    }
+                }
+            }
+            subRow.addView(subCapsule, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
+            container.addView(subRow)
+        }
 
         container.addView(View(context).apply {
             setBackgroundColor(Color.parseColor("#EEF0F4"))
@@ -397,33 +489,37 @@ class SniffBottomSheet(
             setPadding(dp(4), dp(10), dp(4), dp(4))
         }
 
-        val selectedVariant = group.variants[selectedVariantIndex]
         val localReady = StoragePaths.findExistingDownloadedFile(group.displayTitle, selectedVariant.label) != null
 
         bottomRow.addView(
             actionTabItem("✕", tr("关闭", "Close"), "#595F5C", false) {
-                dialog?.dismiss()
+                dismissQuietly()
             },
             LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f)
         )
         bottomRow.addView(
             actionTabItem("✎", tr("重命名", "Rename"), "#595F5C", false) {
+                userManuallySelectedGroup = true
                 showRenameDialog(group) {
-                    renderInto(container)
+                    if (dialog?.isShowing == true) {
+                        renderInto(container)
+                    }
                 }
             },
             LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f)
         )
         bottomRow.addView(
             actionTabItem("▶", if (localReady) tr("播放本地", "Play Local") else tr("播放", "Play"), "#18B368", true) {
-                triggerSmartPlay(group, group.variants[selectedVariantIndex])
+                triggerSmartPlay(group, selectedVariant)
             },
             LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f)
         )
         bottomRow.addView(
             actionTabItem("⬇", tr("下载", "Download"), "#1A1D1F", true) {
-                enqueueDownload(group, group.variants[selectedVariantIndex])
-                renderInto(container)
+                enqueueDownload(group, selectedVariant)
+                if (dialog?.isShowing == true) {
+                    renderInto(container)
+                }
             },
             LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f)
         )
@@ -445,7 +541,8 @@ class SniffBottomSheet(
                 audioUrl = variant.audioUrl,
                 title = "${group.displayTitle} (${variant.label})",
                 isHls = variant.isHls,
-                headers = group.headers
+                headers = group.headers,
+                subtitles = SubtitleDownloader.materializeInlineSpecs(context, group.subtitles)
             )
         }
     }
@@ -462,22 +559,101 @@ class SniffBottomSheet(
                     PlayerActivity.launchLocal(context, existingFile)
                 },
                 onRedownload = {
-                    doStartDownload(group, variant)
+                    doStartDownload(group, variant, forceRedownload = true)
                 }
             )
             return
         }
-        doStartDownload(group, variant)
+        doStartDownload(group, variant, forceRedownload = false)
     }
 
-    private fun doStartDownload(group: SniffedMediaGroup, variant: MediaVariant) {
-        val targetFile = StoragePaths.targetMp4File(group.displayTitle, variant.label)
-        val cleanVariantPath = variant.url.substringBefore('?')
+    private fun selectedSubtitlesForDownload(group: SniffedMediaGroup): List<SubtitleTrackSpec> {
+        if (group.subtitles.isEmpty()) return emptyList()
+        val ordered = SubtitleTrackSpec.sortPreferredFirst(group.subtitles)
+        val choice = subtitleChoiceByGroupId[group.id] ?: SUB_CHOICE_ALL
+        val chosen = when {
+            choice == SUB_CHOICE_NONE -> emptyList()
+            ordered.size == 1 -> ordered
+            choice in ordered.indices -> listOf(ordered[choice])
+            else -> ordered
+        }
+        return SubtitleDownloader.materializeInlineSpecs(context, chosen)
+    }
+
+    private fun showSubtitleChoicePopover(
+        anchor: View,
+        group: SniffedMediaGroup,
+        orderedSubs: List<SubtitleTrackSpec>,
+        currentChoice: Int,
+        onChanged: () -> Unit
+    ) {
+        val isEn = tr("zh", "en") == "en"
+        val options = ArrayList<String>()
+        val choiceValues = ArrayList<Int>()
+
+        if (orderedSubs.size > 1) {
+            val bestLabel = orderedSubs.first().displayLabel(preferEnglishUi = isEn)
+            options.add(
+                tr(
+                    "全部封入 MP4（共 ${orderedSubs.size} 语，默认开启$bestLabel）",
+                    "Embed all ${orderedSubs.size} tracks (default: $bestLabel)"
+                )
+            )
+            choiceValues.add(SUB_CHOICE_ALL)
+            orderedSubs.forEachIndexed { idx, spec ->
+                val lbl = spec.displayLabel(preferEnglishUi = isEn)
+                options.add(tr("仅封入：$lbl", "Embed only: $lbl"))
+                choiceValues.add(idx)
+            }
+        } else {
+            val lbl = orderedSubs.first().displayLabel(preferEnglishUi = isEn)
+            options.add(tr("封入 MP4 软字幕：$lbl", "Embed into MP4: $lbl"))
+            choiceValues.add(0)
+        }
+        options.add(tr("不下载字幕", "Do not download subtitles"))
+        choiceValues.add(SUB_CHOICE_NONE)
+
+        val selectedIdx = choiceValues.indexOf(currentChoice).coerceAtLeast(0)
+        BrowserSheets.showSingleChoicePopover(
+            context = context,
+            anchorView = anchor,
+            title = tr("字幕下载与内封设置", "Subtitle Download Options"),
+            options = options,
+            selectedIndex = selectedIdx,
+            widthDp = 310
+        ) { which ->
+            subtitleChoiceByGroupId[group.id] = choiceValues[which]
+            onChanged()
+        }
+    }
+
+    private fun doStartDownload(
+        group: SniffedMediaGroup,
+        variant: MediaVariant,
+        forceRedownload: Boolean = false
+    ) {
+        val targetFile = StoragePaths.targetVideoFile(
+            title = group.displayTitle,
+            resolutionLabel = variant.label,
+            isHls = variant.isHls,
+            sourceUrl = variant.url
+        )
+        val userChoseNoSubs = (subtitleChoiceByGroupId[group.id] == SUB_CHOICE_NONE)
+        val selectedSubs = selectedSubtitlesForDownload(group)
+        val variantIdentityKey = HlsSniffer.pageIdentityKey(variant.url)
         val existingTask = DownloadRepository.tasks.value.firstOrNull {
             it.targetPath == targetFile.absolutePath ||
-                it.sourceUrl.substringBefore('?') == cleanVariantPath
+                (variantIdentityKey.isNotBlank() && HlsSniffer.pageIdentityKey(it.sourceUrl) == variantIdentityKey)
         }
-        val hasSavedProgress = existingTask != null &&
+        if (forceRedownload) {
+            StoragePaths.findExistingDownloadedFile(group.displayTitle, variant.label)?.delete()
+            targetFile.delete()
+            if (existingTask != null) {
+                DownloadRepository.deleteTaskFilesOnDisk(existingTask, deleteOutputFile = true)
+            }
+        }
+        val hasSavedProgress = !forceRedownload &&
+            existingTask != null &&
             existingTask.status != com.jinbit.fastvideo.model.TaskStatus.COMPLETED &&
             (existingTask.completedSegments > 0 || existingTask.downloadedBytes > 0L)
 
@@ -490,6 +666,7 @@ class SniffBottomSheet(
                 pageUrl = group.pageUrl.ifBlank { existingTask.pageUrl },
                 isHls = variant.isHls,
                 headers = group.headers,
+                subtitles = if (userChoseNoSubs) emptyList() else selectedSubs.ifEmpty { existingTask.subtitles },
                 targetPath = targetFile.absolutePath,
                 totalBytes = if (variant.estimatedBytes > 0L) variant.estimatedBytes else existingTask.totalBytes
             )
@@ -503,15 +680,26 @@ class SniffBottomSheet(
                 pageUrl = group.pageUrl,
                 isHls = variant.isHls,
                 headers = group.headers,
+                subtitles = if (userChoseNoSubs) emptyList() else selectedSubs,
                 targetPath = targetFile.absolutePath,
                 totalBytes = variant.estimatedBytes
             )
         }
-        DownloadService.enqueueAndStart(context, task, forceRestart = hasSavedProgress)
+        val activeDownloadingBefore = DownloadRepository.tasks.value.count {
+            it.status == com.jinbit.fastvideo.model.TaskStatus.DOWNLOADING && it.id != task.id
+        }
+        val maxConcurrent = DownloadRepository.maxConcurrentDownloads.value
+        DownloadService.enqueueAndStart(context, task, forceRestart = hasSavedProgress || forceRedownload)
         if (hasSavedProgress) {
             Toast.makeText(
                 context,
                 tr("已更新视频源链接，从 ${existingTask!!.progressPercent}% 断点继续下载", "Refreshed stream link · Resuming from ${existingTask!!.progressPercent}%"),
+                Toast.LENGTH_SHORT
+            ).show()
+        } else if (activeDownloadingBefore >= maxConcurrent) {
+            Toast.makeText(
+                context,
+                tr("已满 $maxConcurrent 个同时下载，已加入排队等待：${variant.label}", "Queue full ($maxConcurrent active) · Queued: ${variant.label}"),
                 Toast.LENGTH_SHORT
             ).show()
         } else {
@@ -523,7 +711,7 @@ class SniffBottomSheet(
             ).show()
         }
         onDownloadEnqueued()
-        dialog?.dismiss()
+        dismissQuietly()
     }
 
     private fun showRenameDialog(group: SniffedMediaGroup, onRenamed: () -> Unit) {
@@ -535,6 +723,7 @@ class SniffBottomSheet(
         ) { newName ->
             if (newName.isNotBlank()) {
                 group.customTitle = newName
+                onRenameGroup(group.id, newName)
                 onRenamed()
             }
         }
@@ -660,6 +849,9 @@ class SniffBottomSheet(
     private fun dp(v: Int): Int = (v * context.resources.displayMetrics.density).toInt()
 
     companion object {
+        private const val SUB_CHOICE_ALL = -1
+        private const val SUB_CHOICE_NONE = -2
+
         private val coverCache = object : LruCache<String, Bitmap>(8 * 1024) {
             override fun sizeOf(key: String, value: Bitmap): Int = value.byteCount / 1024
         }

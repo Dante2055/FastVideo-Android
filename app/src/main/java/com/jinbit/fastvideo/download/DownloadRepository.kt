@@ -6,6 +6,7 @@ import com.jinbit.fastvideo.model.BookmarkItem
 import com.jinbit.fastvideo.model.CachedVideoMeta
 import com.jinbit.fastvideo.model.DownloadTask
 import com.jinbit.fastvideo.model.TaskStatus
+import com.jinbit.fastvideo.subtitle.SubtitleTrackSpec
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -27,7 +28,10 @@ object DownloadRepository {
     private lateinit var metaPrefs: SharedPreferences
     private lateinit var tasksFile: File
     private val videoMetaMemCache = ConcurrentHashMap<String, CachedVideoMeta>()
+    private val desktopDomainsMemCache = ConcurrentHashMap.newKeySet<String>()
     private val tasksDiskLock = Any()
+    private var nextSnapshotGen: Long = 0L
+    private var lastPersistedGen: Long = 0L
     private val persistScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     @Volatile
     private var checkpointPersistJob: Job? = null
@@ -38,13 +42,24 @@ object DownloadRepository {
     private val _threadCount = MutableStateFlow(24)
     val threadCount: StateFlow<Int> = _threadCount.asStateFlow()
 
+    private val _maxConcurrentDownloads = MutableStateFlow(DownloadQueueScheduler.DEFAULT_CONCURRENT_DOWNLOADS)
+    val maxConcurrentDownloads: StateFlow<Int> = _maxConcurrentDownloads.asStateFlow()
+
+    private val _queuedOrder = MutableStateFlow<List<String>>(emptyList())
+    val queuedOrder: StateFlow<List<String>> = _queuedOrder.asStateFlow()
+
     fun init(context: Context) {
         appContext = context.applicationContext
         prefs = appContext.getSharedPreferences("fastvideo_prefs", Context.MODE_PRIVATE)
         metaPrefs = appContext.getSharedPreferences("fastvideo_video_meta", Context.MODE_PRIVATE)
         tasksFile = File(appContext.filesDir, "download_tasks.json")
         loadVideoMetaCache()
+        loadDesktopDomainsCache()
         _threadCount.value = prefs.getInt("hls_threads", 24).coerceIn(1, 32)
+        _maxConcurrentDownloads.value = DownloadQueueScheduler.clampConcurrency(
+            prefs.getInt("max_concurrent_downloads", DownloadQueueScheduler.DEFAULT_CONCURRENT_DOWNLOADS)
+        )
+        _queuedOrder.value = emptyList()
         if (!prefs.getBoolean("adblock_reset_v120", false)) {
             prefs.edit().putBoolean("adblock_enabled", true).putBoolean("adblock_reset_v120", true).apply()
         }
@@ -60,42 +75,89 @@ object DownloadRepository {
         prefs.edit().putBoolean("adblock_enabled", enabled).apply()
     }
 
-    fun isStreamDirectMuxEnabled(): Boolean = prefs.getBoolean("stream_direct_mux", true)
+    private fun loadDesktopDomainsCache() {
+        desktopDomainsMemCache.clear()
+        val raw = prefs.getString("desktop_site_domains_json", null) ?: return
+        runCatching {
+            val arr = JSONArray(raw)
+            for (i in 0 until arr.length()) {
+                val d = arr.optString(i).trim().lowercase()
+                if (d.isNotEmpty()) desktopDomainsMemCache.add(d)
+            }
+        }
+    }
+
+    fun getDesktopSiteDomains(): Set<String> = HashSet(desktopDomainsMemCache)
+
+    fun isDesktopDomain(domainKey: String?): Boolean {
+        if (domainKey.isNullOrBlank()) return false
+        return domainKey.trim().lowercase() in desktopDomainsMemCache
+    }
+
+    fun setDesktopDomainEnabled(domainKey: String?, enabled: Boolean) {
+        val clean = domainKey?.trim()?.lowercase()?.takeIf { it.isNotEmpty() } ?: return
+        val changed = if (enabled) {
+            desktopDomainsMemCache.add(clean)
+        } else {
+            desktopDomainsMemCache.remove(clean)
+        }
+        if (changed && ::prefs.isInitialized) {
+            val arr = JSONArray()
+            desktopDomainsMemCache.sorted().forEach { arr.put(it) }
+            prefs.edit().putString("desktop_site_domains_json", arr.toString()).apply()
+        }
+    }
+
+    fun isStreamDirectMuxEnabled(): Boolean =
+        if (::prefs.isInitialized) prefs.getBoolean("stream_direct_mux", true) else true
 
     fun setStreamDirectMuxEnabled(enabled: Boolean) {
+        if (!::prefs.isInitialized) return
         prefs.edit().putBoolean("stream_direct_mux", enabled).apply()
     }
 
-    fun isAutoRateLimitHealEnabled(): Boolean = prefs.getBoolean("auto_ratelimit_heal", true)
+    fun isAutoRateLimitHealEnabled(): Boolean =
+        if (::prefs.isInitialized) prefs.getBoolean("auto_ratelimit_heal", true) else true
 
     fun setAutoRateLimitHealEnabled(enabled: Boolean) {
+        if (!::prefs.isInitialized) return
         prefs.edit().putBoolean("auto_ratelimit_heal", enabled).apply()
     }
 
-    fun isDefaultSoftwareDecoder(): Boolean = prefs.getBoolean("player_default_sw", false)
+    fun isDefaultSoftwareDecoder(): Boolean =
+        if (::prefs.isInitialized) prefs.getBoolean("player_default_sw", false) else false
 
     fun setDefaultSoftwareDecoder(enabled: Boolean) {
+        if (!::prefs.isInitialized) return
         prefs.edit().putBoolean("player_default_sw", enabled).apply()
     }
 
-    fun getLongPressSpeed(): Int = prefs.getInt("player_longpress_speed", 3).let {
-        if (it in intArrayOf(2, 3, 4, 6)) it else 3
+    fun getLongPressSpeed(): Int {
+        if (!::prefs.isInitialized) return 3
+        return prefs.getInt("player_longpress_speed", 3).let {
+            if (it in intArrayOf(2, 3, 4, 6)) it else 3
+        }
     }
 
     fun setLongPressSpeed(speed: Int) {
+        if (!::prefs.isInitialized) return
         val valid = if (speed in intArrayOf(2, 3, 4, 6)) speed else 3
         prefs.edit().putInt("player_longpress_speed", valid).apply()
     }
 
-    fun isShortClipFilterEnabled(): Boolean = prefs.getBoolean("filter_short_clips", true)
+    fun isShortClipFilterEnabled(): Boolean =
+        if (::prefs.isInitialized) prefs.getBoolean("filter_short_clips", true) else true
 
     fun setShortClipFilterEnabled(enabled: Boolean) {
+        if (!::prefs.isInitialized) return
         prefs.edit().putBoolean("filter_short_clips", enabled).apply()
     }
 
-    fun isScanHiddenDirsEnabled(): Boolean = prefs.getBoolean("scan_hidden_nomedia_dirs", true)
+    fun isScanHiddenDirsEnabled(): Boolean =
+        if (::prefs.isInitialized) prefs.getBoolean("scan_hidden_nomedia_dirs", true) else true
 
     fun setScanHiddenDirsEnabled(enabled: Boolean) {
+        if (!::prefs.isInitialized) return
         prefs.edit().putBoolean("scan_hidden_nomedia_dirs", enabled).apply()
     }
 
@@ -112,9 +174,11 @@ object DownloadRepository {
         prefs.edit().putString("app_language_mode", valid).apply()
     }
 
-    fun isAutoCheckUpdateEnabled(): Boolean = prefs.getBoolean("auto_check_github_update", true)
+    fun isAutoCheckUpdateEnabled(): Boolean =
+        if (::prefs.isInitialized) prefs.getBoolean("auto_check_github_update", true) else true
 
     fun setAutoCheckUpdateEnabled(enabled: Boolean) {
+        if (!::prefs.isInitialized) return
         prefs.edit().putBoolean("auto_check_github_update", enabled).apply()
     }
 
@@ -160,6 +224,7 @@ object DownloadRepository {
         val children = appContext.cacheDir.listFiles() ?: return 0L
         for (f in children) {
             if (f.name == "video_thumbs") continue
+            if (f.name == "sub_inline" && activeIds.isNotEmpty()) continue
             if (f.name.startsWith("hls_work_") && f.name in activeIds) continue
             total += dirOrFileSize(f)
         }
@@ -174,6 +239,7 @@ object DownloadRepository {
         val children = appContext.cacheDir.listFiles() ?: return 0L
         for (f in children) {
             if (f.name == "video_thumbs") continue
+            if (f.name == "sub_inline" && activeIds.isNotEmpty()) continue
             if (f.name.startsWith("hls_work_") && f.name in activeIds) continue
             f.deleteRecursively()
         }
@@ -194,6 +260,20 @@ object DownloadRepository {
         prefs.edit().putInt("hls_threads", c).apply()
     }
 
+    fun setMaxConcurrentDownloads(count: Int) {
+        val c = DownloadQueueScheduler.clampConcurrency(count)
+        _maxConcurrentDownloads.value = c
+        if (::prefs.isInitialized) {
+            prefs.edit().putInt("max_concurrent_downloads", c).apply()
+        }
+    }
+
+    fun updateQueuedOrder(order: List<String>) {
+        if (_queuedOrder.value != order) {
+            _queuedOrder.value = order
+        }
+    }
+
     @Synchronized
     fun upsertTask(task: DownloadTask, persist: Boolean = true) {
         val list = _tasks.value.toMutableList()
@@ -205,8 +285,117 @@ object DownloadRepository {
             list.add(0, fresh)
         }
         val snapshot = list.toList()
+        val gen = ++nextSnapshotGen
         _tasks.value = snapshot
-        if (persist) persistTasksNow(snapshot)
+        if (persist) persistTasksNow(snapshot, gen)
+    }
+
+    /**
+     * Safely prepares a task for queueing/starting without overwriting live `DOWNLOADING` / `MUXING` /
+     * `COMPLETED` states or regressing `completedSegments` / `downloadedBytes` when a stale UI snapshot arrives.
+     */
+    @Synchronized
+    fun prepareTaskForEnqueue(incoming: DownloadTask, forceRestart: Boolean): DownloadTask? {
+        val list = _tasks.value.toMutableList()
+        val idx = list.indexOfFirst { it.id == incoming.id }
+        val prepared: DownloadTask
+        if (idx >= 0) {
+            val cur = list[idx]
+            if (!forceRestart &&
+                (cur.status == TaskStatus.DOWNLOADING || cur.status == TaskStatus.MUXING || cur.status == TaskStatus.QUEUED)
+            ) {
+                return cur
+            }
+            if (!forceRestart && cur.status == TaskStatus.COMPLETED && File(cur.targetPath).exists()) {
+                return null
+            }
+            prepared = if (forceRestart) {
+                incoming.copy(
+                    completedSegments = maxOf(cur.completedSegments, incoming.completedSegments).takeIf { incoming.completedSegments > 0 || incoming.downloadedBytes > 0L } ?: incoming.completedSegments,
+                    totalSegments = if (incoming.totalSegments > 0) incoming.totalSegments else (if (incoming.completedSegments > 0) cur.totalSegments else 0),
+                    downloadedBytes = maxOf(cur.downloadedBytes, incoming.downloadedBytes).takeIf { incoming.completedSegments > 0 || incoming.downloadedBytes > 0L } ?: incoming.downloadedBytes,
+                    status = TaskStatus.QUEUED,
+                    statusHint = "",
+                    errorMessage = "",
+                    speedBytesPerSec = 0L
+                )
+            } else {
+                cur.copy(
+                    status = TaskStatus.QUEUED,
+                    statusHint = "",
+                    errorMessage = "",
+                    speedBytesPerSec = 0L
+                )
+            }
+            list[idx] = prepared
+        } else {
+            prepared = incoming.copy(
+                status = TaskStatus.QUEUED,
+                statusHint = "",
+                errorMessage = "",
+                speedBytesPerSec = 0L
+            )
+            list.add(0, prepared)
+        }
+        val snapshot = list.toList()
+        val gen = ++nextSnapshotGen
+        _tasks.value = snapshot
+        persistTasksNow(snapshot, gen)
+        return prepared
+    }
+
+    @Synchronized
+    fun prepareTaskForResumeOrPrioritizeById(taskId: String): DownloadTask? {
+        val list = _tasks.value.toMutableList()
+        val idx = list.indexOfFirst { it.id == taskId }
+        if (idx < 0) return null
+        val cur = list[idx]
+        if (cur.status == TaskStatus.COMPLETED) return null
+        if (cur.status == TaskStatus.DOWNLOADING || cur.status == TaskStatus.MUXING || cur.status == TaskStatus.QUEUED) {
+            return cur
+        }
+        val updated = cur.copy(
+            status = TaskStatus.QUEUED,
+            statusHint = "",
+            errorMessage = "",
+            speedBytesPerSec = 0L
+        )
+        list[idx] = updated
+        val snapshot = list.toList()
+        val gen = ++nextSnapshotGen
+        _tasks.value = snapshot
+        persistTasksNow(snapshot, gen)
+        return updated
+    }
+
+    @Synchronized
+    fun markBatchQueued(taskIds: Collection<String>): List<String> {
+        if (taskIds.isEmpty()) return emptyList()
+        val idSet = taskIds.toHashSet()
+        val list = _tasks.value.toMutableList()
+        var changed = false
+        for (i in list.indices) {
+            val cur = list[i]
+            if (cur.id in idSet && (cur.status == TaskStatus.PAUSED || cur.status == TaskStatus.FAILED)) {
+                list[i] = cur.copy(
+                    status = TaskStatus.QUEUED,
+                    statusHint = "",
+                    errorMessage = "",
+                    speedBytesPerSec = 0L
+                )
+                changed = true
+            }
+        }
+        if (changed) {
+            val snapshot = list.toList()
+            val gen = ++nextSnapshotGen
+            _tasks.value = snapshot
+            persistTasksNow(snapshot, gen)
+        }
+        return taskIds.filter { id ->
+            val st = list.firstOrNull { it.id == id }?.status
+            st == TaskStatus.QUEUED || st == TaskStatus.PAUSED || st == TaskStatus.FAILED
+        }
     }
 
     @Synchronized
@@ -218,13 +407,14 @@ object DownloadRepository {
         val updated = transform(prev)
         list[idx] = updated
         val snapshot = list.toList()
+        val gen = ++nextSnapshotGen
         _tasks.value = snapshot
         if (persist) {
             val isCriticalStateChange = prev.status != updated.status ||
                 prev.targetPath != updated.targetPath ||
                 updated.status != TaskStatus.DOWNLOADING
             if (isCriticalStateChange) {
-                persistTasksNow(snapshot)
+                persistTasksNow(snapshot, gen)
             } else {
                 scheduleThrottledCheckpoint()
             }
@@ -233,20 +423,87 @@ object DownloadRepository {
     }
 
     @Synchronized
-    fun removeTask(taskId: String, deleteFile: Boolean) {
+    fun removeTaskRecord(taskId: String): DownloadTask? {
         val list = _tasks.value.toMutableList()
-        val removed = list.firstOrNull { it.id == taskId }
+        val removed = list.firstOrNull { it.id == taskId } ?: return null
         list.removeAll { it.id == taskId }
         val snapshot = list.toList()
+        val gen = ++nextSnapshotGen
         _tasks.value = snapshot
-        persistTasksNow(snapshot)
-        if (deleteFile && removed != null) {
-            File(removed.targetPath).delete()
+        persistTasksNow(snapshot, gen)
+        return removed
+    }
+
+    fun deleteTaskFilesOnDisk(removed: DownloadTask, deleteOutputFile: Boolean) {
+        val target = File(removed.targetPath)
+        val parent = target.parentFile
+        val baseNoExt = target.nameWithoutExtension
+        if (deleteOutputFile) {
+            target.delete()
             File("${removed.targetPath}.part").delete()
-            HlsMuxDownloader.taskCacheDir(appContext, taskId).deleteRecursively()
-        } else if (removed != null && removed.status != TaskStatus.COMPLETED) {
-            HlsMuxDownloader.taskCacheDir(appContext, taskId).deleteRecursively()
+            if (parent != null) {
+                File(parent, "$baseNoExt.ts.part").delete()
+                File(parent, "$baseNoExt.ts").takeIf { target.extension.equals("ts", true) }?.delete()
+                File(parent, "$baseNoExt.srt").delete()
+            }
+            if (::appContext.isInitialized) {
+                HlsMuxDownloader.taskCacheDir(appContext, removed.id).deleteRecursively()
+            }
+        } else if (removed.status != TaskStatus.COMPLETED) {
+            File("${removed.targetPath}.part").delete()
+            if (parent != null) {
+                File(parent, "$baseNoExt.ts.part").delete()
+            }
+            if (::appContext.isInitialized) {
+                HlsMuxDownloader.taskCacheDir(appContext, removed.id).deleteRecursively()
+            }
         }
+    }
+
+    @Synchronized
+    fun removeTask(taskId: String, deleteFile: Boolean) {
+        val removed = removeTaskRecord(taskId) ?: return
+        deleteTaskFilesOnDisk(removed, deleteOutputFile = deleteFile)
+    }
+
+    @Synchronized
+    fun onLocalVideoRenamed(oldPath: String, newFile: File) {
+        migrateResumePosition(oldPath, newFile.absolutePath)
+        val list = _tasks.value.toMutableList()
+        var changed = false
+        for (i in list.indices) {
+            val t = list[i]
+            if (t.targetPath == oldPath) {
+                list[i] = t.copy(
+                    title = newFile.nameWithoutExtension,
+                    targetPath = newFile.absolutePath
+                )
+                changed = true
+            }
+        }
+        if (changed) {
+            val snapshot = list.toList()
+            val gen = ++nextSnapshotGen
+            _tasks.value = snapshot
+            persistTasksNow(snapshot, gen)
+        }
+    }
+
+    fun migrateResumePosition(oldKey: String, newKey: String) {
+        if (!::prefs.isInitialized || oldKey == newKey) return
+        val oldPrefKey = "pos_${oldKey.hashCode()}"
+        if (prefs.contains(oldPrefKey)) {
+            val saved = prefs.getLong(oldPrefKey, 0L)
+            prefs.edit()
+                .remove(oldPrefKey)
+                .putLong("pos_${newKey.hashCode()}", saved)
+                .apply()
+        }
+    }
+
+    fun clearResumePosition(key: String) {
+        if (!::prefs.isInitialized) return
+        prefs.edit().remove("pos_${key.hashCode()}").apply()
     }
 
     fun getTask(taskId: String): DownloadTask? = _tasks.value.firstOrNull { it.id == taskId }
@@ -427,7 +684,9 @@ object DownloadRepository {
                 }
                 val tgtPath = o.getString("targetPath")
                 val tgtFile = File(tgtPath)
-                if (status != TaskStatus.COMPLETED && tgtFile.exists() && tgtFile.length() > 0L) {
+                val hasStagingPart = File("$tgtPath.part").exists() ||
+                    (tgtFile.parentFile != null && File(tgtFile.parentFile, "${tgtFile.nameWithoutExtension}.ts.part").exists())
+                if (status != TaskStatus.COMPLETED && !hasStagingPart && tgtFile.exists() && tgtFile.length() > 0L) {
                     status = TaskStatus.COMPLETED
                     needsResave = true
                 }
@@ -446,6 +705,7 @@ object DownloadRepository {
                     pageUrl = o.optString("pageUrl", ""),
                     isHls = o.optBoolean("isHls", true),
                     headers = hdrs,
+                    subtitles = SubtitleTrackSpec.fromJsonArray(o.optJSONArray("subtitles")),
                     targetPath = tgtPath,
                     status = status,
                     totalSegments = o.optInt("totalSegments", 0),
@@ -473,9 +733,10 @@ object DownloadRepository {
                 )
             }
             val snapshot = list.toList()
+            val gen = ++nextSnapshotGen
             _tasks.value = snapshot
             if (needsResave) {
-                persistTasksNow(snapshot)
+                persistTasksNow(snapshot, gen)
             }
         } catch (_: Exception) {
         }
@@ -490,27 +751,38 @@ object DownloadRepository {
         return null
     }
 
+    @Synchronized
+    private fun captureLatestSnapshotAndGen(): Pair<List<DownloadTask>, Long> =
+        _tasks.value to nextSnapshotGen
+
     private fun scheduleThrottledCheckpoint() {
         if (checkpointPersistJob?.isActive == true) return
         checkpointPersistJob = persistScope.launch {
             delay(1500L)
-            persistTasksToDisk(_tasks.value)
+            val (snap, gen) = captureLatestSnapshotAndGen()
+            persistTasksToDisk(snap, gen)
         }
     }
 
-    private fun persistTasksNow(snapshot: List<DownloadTask>) {
+    private fun persistTasksNow(snapshot: List<DownloadTask>, generation: Long) {
         checkpointPersistJob?.cancel()
         checkpointPersistJob = null
         if (!::tasksFile.isInitialized) return
-        persistTasksToDisk(snapshot)
+        persistScope.launch {
+            persistTasksToDisk(snapshot, generation)
+        }
     }
 
-    private fun persistTasksToDisk(list: List<DownloadTask>) {
+    private fun persistTasksToDisk(list: List<DownloadTask>, generation: Long) {
         if (!::tasksFile.isInitialized) return
         try {
-            val json = serializeTasksJson(list)
             synchronized(tasksDiskLock) {
+                if (generation < lastPersistedGen) {
+                    return
+                }
+                val json = serializeTasksJson(list)
                 writeTextAtomically(tasksFile, json)
+                lastPersistedGen = generation
             }
         } catch (_: Exception) {
         }
@@ -531,6 +803,7 @@ object DownloadRepository {
                     .put("pageUrl", t.pageUrl)
                     .put("isHls", t.isHls)
                     .put("headers", hdrObj)
+                    .put("subtitles", SubtitleTrackSpec.toJsonArray(t.subtitles))
                     .put("targetPath", t.targetPath)
                     .put("status", t.status.name)
                     .put("totalSegments", t.totalSegments)

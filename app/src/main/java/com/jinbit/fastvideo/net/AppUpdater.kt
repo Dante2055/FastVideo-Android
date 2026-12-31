@@ -127,9 +127,9 @@ object AppUpdater {
     fun getCurrentVersionName(context: Context): String {
         return try {
             val pi = context.packageManager.getPackageInfo(context.packageName, 0)
-            pi.versionName?.takeIf { it.isNotBlank() } ?: "1.4.2"
+            pi.versionName?.takeIf { it.isNotBlank() } ?: "1.5.4"
         } catch (_: Exception) {
-            "1.4.2"
+            "1.5.4"
         }
     }
 
@@ -146,6 +146,7 @@ object AppUpdater {
     fun wasPromptDismissed(tagName: String): Boolean = (dismissedPromptTag == tagName)
 
     suspend fun checkLatestRelease(context: Context): CheckResult = withContext(Dispatchers.IO) {
+        lastGithubDirectOk = false
         val currentVer = getCurrentVersionName(context)
         val wave1 = listOf(
             ProbeSource(LATEST_RELEASE_API, isGithubApi = true),
@@ -336,7 +337,7 @@ object AppUpdater {
             apkName = "FastVideo-$tagName.apk"
             apkUrl = "$GITHUB_REPO_URL/releases/download/$tagName/$apkName"
         }
-        val shaMatch = Regex("(?i)SHA-256[^0-9a-fA-F]*([0-9a-fA-F]{64})")
+        val shaMatch = Regex("(?i)SHA-?256[\\s\\S]{0,160}?\\b([0-9a-fA-F]{64})\\b")
             .find(bodyNotes)?.groupValues?.getOrNull(1)?.lowercase()
             ?.takeIf { isValidSha256Hex(it) }
             ?: assetDigestSha
@@ -453,7 +454,7 @@ object AppUpdater {
             }
 
             val updatesDir = File(context.cacheDir, "updates").apply { mkdirs() }
-            val safeName = info.apkName.replace(Regex("[^a-zA-Z0-9._-]"), "_")
+            val safeName = sanitizeApkFileName(info.apkName)
             val targetFile = File(updatesDir, safeName)
             if (targetFile.exists() && targetFile.length() > 500_000L && hasValidApkHeader(targetFile)) {
                 val sizeOk = (info.apkSizeBytes <= 0L || targetFile.length() == info.apkSizeBytes)
@@ -681,22 +682,40 @@ object AppUpdater {
         return md.digest().joinToString("") { "%02x".format(it) }
     }
 
+    internal fun sanitizeApkFileName(rawName: String): String {
+        val cleaned = rawName.trim()
+            .substringAfterLast('/')
+            .substringAfterLast('\\')
+            .replace(Regex("[^a-zA-Z0-9._-]"), "_")
+            .trimStart('.', '_')
+        val base = cleaned.ifBlank { "FastVideo-update.apk" }
+        return if (base.endsWith(".apk", ignoreCase = true)) base else "$base.apk"
+    }
+
     internal fun isNewerVersion(remote: String, local: String): Boolean {
-        val rParts = parseVersionParts(remote)
-        val lParts = parseVersionParts(local)
+        val (rParts, rPreRelease) = parseVersionTuple(remote)
+        val (lParts, lPreRelease) = parseVersionTuple(local)
         val maxLen = maxOf(rParts.size, lParts.size)
         for (i in 0 until maxLen) {
             val rv = rParts.getOrElse(i) { 0 }
             val lv = lParts.getOrElse(i) { 0 }
             if (rv != lv) return rv > lv
         }
+        // Same numeric version: final stable release (empty pre-release) is newer than -rc/-beta pre-release
+        if (lPreRelease.isNotEmpty() && rPreRelease.isEmpty()) return true
         return false
     }
 
-    private fun parseVersionParts(ver: String): List<Int> {
-        return ver.removePrefix("v").removePrefix("V")
-            .substringBefore("-")
-            .split(".")
-            .map { it.trim().toIntOrNull() ?: 0 }
+    private fun parseVersionTuple(ver: String): Pair<List<Int>, String> {
+        val noBuild = ver.trim()
+            .removePrefix("v")
+            .removePrefix("V")
+            .trim()
+            .substringBefore("+")
+        val dashIdx = noBuild.indexOf('-')
+        val core = if (dashIdx >= 0) noBuild.substring(0, dashIdx) else noBuild
+        val pre = if (dashIdx >= 0) noBuild.substring(dashIdx + 1).trim() else ""
+        val parts = core.split(".").map { it.trim().toIntOrNull() ?: 0 }
+        return parts to pre
     }
 }

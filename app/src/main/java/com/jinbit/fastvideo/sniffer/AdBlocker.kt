@@ -5,6 +5,7 @@ import android.webkit.WebResourceResponse
 import java.io.ByteArrayInputStream
 
 object AdBlocker {
+    @Volatile
     var enabled: Boolean = true
 
     private val EMPTY_BYTES = ByteArray(0)
@@ -85,10 +86,12 @@ object AdBlocker {
         "pallingwiddergypsied.",
         "mistymeat.",
         "kosher-replacement.",
-        "illexamination."
+        "illexamination.",
+        "storagexhd."
     )
 
     private val BLOCKED_SUFFIXES = hashSetOf(
+        "storagexhd.com",
         "sexad.net",
         "superchat.live",
         "irtyc.com",
@@ -142,7 +145,6 @@ object AdBlocker {
         "ad-provider",
         "tsyndicate",
         "doppiocdn",
-        "doppio",
         "bcrncdn",
         "saawsedge",
         "edge-hls",
@@ -197,9 +199,28 @@ object AdBlocker {
         return false
     }
 
+    private fun extractHostFast(rawUrl: String): String {
+        val schemeSep = rawUrl.indexOf("://")
+        if (schemeSep < 0) return ""
+        val authStart = schemeSep + 3
+        var authEnd = authStart
+        while (authEnd < rawUrl.length) {
+            val ch = rawUrl[authEnd]
+            if (ch == '/' || ch == '?' || ch == '#') break
+            authEnd++
+        }
+        if (authEnd <= authStart) return ""
+        val authority = rawUrl.substring(authStart, authEnd).substringAfterLast('@')
+        if (authority.startsWith('[')) {
+            val close = authority.indexOf(']')
+            return if (close > 1) authority.substring(1, close).lowercase() else ""
+        }
+        return authority.substringBefore(':').lowercase()
+    }
+
     fun isAdUri(uri: Uri?, rawUrl: String? = uri?.toString()): Boolean {
         if (!enabled || rawUrl.isNullOrBlank()) return false
-        val host = uri?.host?.lowercase().orEmpty()
+        val host = uri?.host?.lowercase()?.takeIf { it.isNotEmpty() } ?: extractHostFast(rawUrl)
         if (host.isNotEmpty() && matchesDomainSuffix(host, SAFE_MEDIA_SUFFIXES)) {
             return false
         }
@@ -224,12 +245,18 @@ object AdBlocker {
     }
 
     fun shouldBlockNavigation(currentPageUrl: String?, targetUrl: String?): Boolean {
-        if (!enabled || targetUrl.isNullOrBlank()) return false
-        if (!targetUrl.startsWith("http://") && !targetUrl.startsWith("https://")) {
+        if (targetUrl.isNullOrBlank()) return false
+        val trimmed = targetUrl.trim()
+        // Always prevent main-frame navigation to non-HTTP(S) schemes (e.g. bilibili://, snssdk://)
+        // regardless of AdBlocker toggle so WebView never renders net::ERR_UNKNOWN_URL_SCHEME.
+        if (!trimmed.startsWith("http://", ignoreCase = true) &&
+            !trimmed.startsWith("https://", ignoreCase = true)
+        ) {
             return true
         }
-        if (isAdUrl(targetUrl)) return true
-        val lower = targetUrl.lowercase()
+        if (!enabled) return false
+        if (isAdUrl(trimmed)) return true
+        val lower = trimmed.lowercase()
         if (lower.contains("/out/") || lower.contains("aff_id=") || lower.contains("popunder=")) {
             return true
         }

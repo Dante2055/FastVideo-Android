@@ -163,6 +163,13 @@ class MainActivity : AppCompatActivity() {
         if (currentTab == 2) videosController.onHostResume()
     }
 
+    override fun onDestroy() {
+        if (::browserController.isInitialized) {
+            browserController.destroy()
+        }
+        super.onDestroy()
+    }
+
     private fun refreshLanguageTexts() {
         val navNames = bottomNavNames()
         tabLabels.forEachIndexed { i, tv ->
@@ -183,15 +190,18 @@ class MainActivity : AppCompatActivity() {
         if (intent == null) return
         when (intent.action) {
             Intent.ACTION_VIEW -> {
-                val url = intent.dataString
-                if (!url.isNullOrBlank() && (url.startsWith("http://") || url.startsWith("https://"))) {
+                val url = intent.dataString?.trim()
+                if (!url.isNullOrBlank() &&
+                    (url.startsWith("http://", ignoreCase = true) || url.startsWith("https://", ignoreCase = true))
+                ) {
                     switchTab(0)
                     browserController.openExternalUrl(url)
                 }
             }
             Intent.ACTION_SEND -> {
                 val shared = intent.getStringExtra(Intent.EXTRA_TEXT).orEmpty()
-                val urlMatch = Regex("https?://\\S+").find(shared)?.value
+                val urlMatch = SHARED_HTTP_URL_REGEX.find(shared)?.value
+                    ?.trimEnd('.', ',', ';', ':', '!', '?', ')', ']', '>', '"', '\'')
                 if (!urlMatch.isNullOrBlank()) {
                     switchTab(0)
                     browserController.openExternalUrl(urlMatch)
@@ -425,16 +435,34 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun requestNecessaryPermissionsIfNeeded() {
+        val neededRuntimePerms = ArrayList<String>(3)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+                neededRuntimePerms.add(Manifest.permission.POST_NOTIFICATIONS)
+            }
+        }
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
             if (!Environment.isExternalStorageManager()) {
-                try {
-                    startActivity(
-                        Intent(
-                            Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
-                            Uri.parse("package:$packageName")
+                val fallbackPerm = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    Manifest.permission.READ_MEDIA_VIDEO
+                } else {
+                    Manifest.permission.READ_EXTERNAL_STORAGE
+                }
+                if (ContextCompat.checkSelfPermission(this, fallbackPerm) != PackageManager.PERMISSION_GRANTED) {
+                    neededRuntimePerms.add(fallbackPerm)
+                }
+                val prefs = getSharedPreferences("fastvideo_prefs", Context.MODE_PRIVATE)
+                if (!prefs.getBoolean("prompted_all_files_once", false)) {
+                    prefs.edit().putBoolean("prompted_all_files_once", true).apply()
+                    try {
+                        startActivity(
+                            Intent(
+                                Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                                Uri.parse("package:$packageName")
+                            )
                         )
-                    )
-                } catch (_: Exception) {
+                    } catch (_: Exception) {
+                    }
                 }
             }
         } else {
@@ -442,11 +470,23 @@ class MainActivity : AppCompatActivity() {
                 Manifest.permission.READ_EXTERNAL_STORAGE,
                 Manifest.permission.WRITE_EXTERNAL_STORAGE
             )
-            if (perms.any { ContextCompat.checkSelfPermission(this, it) != PackageManager.PERMISSION_GRANTED }) {
-                ActivityCompat.requestPermissions(this, perms, 100)
+            for (p in perms) {
+                if (ContextCompat.checkSelfPermission(this, p) != PackageManager.PERMISSION_GRANTED) {
+                    neededRuntimePerms.add(p)
+                }
             }
+        }
+        if (neededRuntimePerms.isNotEmpty()) {
+            ActivityCompat.requestPermissions(this, neededRuntimePerms.toTypedArray(), 100)
         }
     }
 
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
+
+    companion object {
+        private val SHARED_HTTP_URL_REGEX = Regex(
+            "https?://[A-Za-z0-9\\-._~:/?#\\[\\]@!$&'()*+,;=%]+",
+            RegexOption.IGNORE_CASE
+        )
+    }
 }

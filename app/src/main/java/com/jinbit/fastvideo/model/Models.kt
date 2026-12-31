@@ -1,6 +1,7 @@
 package com.jinbit.fastvideo.model
 
 import android.os.Environment
+import com.jinbit.fastvideo.subtitle.SubtitleTrackSpec
 import com.jinbit.fastvideo.ui.tr
 import java.io.File
 import java.util.Locale
@@ -24,8 +25,20 @@ data class SniffedMediaGroup(
     var thumbnailUrl: String?,
     val variants: MutableList<MediaVariant>,
     val headers: Map<String, String>,
+    val subtitles: MutableList<SubtitleTrackSpec> = mutableListOf(),
+    var userRenamedTitle: Boolean = false,
     val createdAt: Long = System.currentTimeMillis()
 ) {
+    /**
+     * Produces an isolated, thread-safe deep snapshot of mutable child collections so UI threads
+     * (`SniffBottomSheet`, `BrowserViewController`) can iterate freely while `HlsSniffer`
+     * concurrently enriches/merges variants and subtitles on `Dispatchers.IO`.
+     */
+    fun snapshotCopy(): SniffedMediaGroup = copy(
+        variants = ArrayList(variants),
+        headers = LinkedHashMap(headers),
+        subtitles = ArrayList(subtitles)
+    )
     val displayTitle: String
         get() = customTitle.ifBlank { pageTitle.ifBlank { tr("网页视频_${id.takeLast(6)}", "Video_${id.takeLast(6)}") } }
 
@@ -75,6 +88,7 @@ data class DownloadTask(
     val pageUrl: String = "",
     val isHls: Boolean,
     val headers: Map<String, String>,
+    val subtitles: List<SubtitleTrackSpec> = emptyList(),
     val targetPath: String,
     val status: TaskStatus = TaskStatus.QUEUED,
     val totalSegments: Int = 0,
@@ -129,6 +143,8 @@ object StoragePaths {
     private val MULTI_SPACE_REGEX = Regex("\\s+")
     private val EPISODE_CODE_REGEX = Regex("^([A-Za-z]{2,6}-\\d{2,5})")
     private val RES_SUFFIX_DOT_REGEX = Regex("_\\d{3,4}P\\.", RegexOption.IGNORE_CASE)
+    private val DOWNLOADED_VIDEO_EXTS = listOf("mp4", "ts", "webm", "mkv", "mov", "m4v", "flv")
+    private val DIRECT_PRESERVED_EXTS = setOf("webm", "mkv", "mov", "m4v", "flv")
     private val RES_TIER_NAME_REGEX = Regex(
         "(?:^|[\\[_\\-\\s])(4K|2K|2160P|1440P|1080P|720P|540P|480P|360P)(?:$|[\\]_\\-\\s])",
         RegexOption.IGNORE_CASE
@@ -163,6 +179,16 @@ object StoragePaths {
     }
 
     fun targetMp4File(title: String, resolutionLabel: String): File {
+        return targetVideoFile(title = title, resolutionLabel = resolutionLabel, isHls = true, sourceUrl = "")
+    }
+
+    fun targetVideoFile(
+        title: String,
+        resolutionLabel: String,
+        isHls: Boolean = true,
+        sourceUrl: String = "",
+        targetDir: File = fastVideoDir()
+    ): File {
         val base = sanitizeFileName(title)
         val suffix = if (resolutionLabel.isNotBlank() &&
             !base.endsWith("_$resolutionLabel", ignoreCase = true) &&
@@ -173,36 +199,54 @@ object StoragePaths {
         } else {
             ""
         }
-        return File(fastVideoDir(), "$base$suffix.mp4")
+        val ext = if (!isHls && sourceUrl.isNotBlank()) {
+            val cleanPath = sourceUrl.substringBefore('#').substringBefore('?')
+            val urlExt = cleanPath.substringAfterLast('/', "").substringAfterLast('.', "").lowercase(Locale.US)
+            if (urlExt in DIRECT_PRESERVED_EXTS) urlExt else "mp4"
+        } else {
+            "mp4"
+        }
+        return File(targetDir, "$base$suffix.$ext")
     }
 
     /**
      * Checks whether a given title + resolution already exists locally (either exact
-     * `<title>_<res>.mp4`/`.ts` or `<title>.mp4` or prefix-matched code like `EP-01`).
+     * `<title>_<res>.<ext>` or `<title>.<ext>` or prefix-matched code like `EP-01` with strict
+     * non-digit boundary so `EP-10` never collides with `EP-100`).
      */
-    fun findExistingDownloadedFile(title: String, resolutionLabel: String): File? {
-        val dir = fastVideoDir()
+    fun findExistingDownloadedFile(title: String, resolutionLabel: String, targetDir: File = fastVideoDir()): File? {
+        val dir = targetDir
         if (!dir.exists()) return null
         val base = sanitizeFileName(title)
-        val exactMp4 = File(dir, "${base}_${resolutionLabel}.mp4")
-        if (exactMp4.exists() && exactMp4.length() > 0L) return exactMp4
-        val exactTs = File(dir, "${base}_${resolutionLabel}.ts")
-        if (exactTs.exists() && exactTs.length() > 0L) return exactTs
-        val plainMp4 = File(dir, "$base.mp4")
-        if (plainMp4.exists() && plainMp4.length() > 0L && (resolutionLabel == "1080P" || resolutionLabel == "源画质")) {
-            return plainMp4
+        val isSourceOr1080 = resolutionLabel == "1080P" ||
+            resolutionLabel == "源画质" ||
+            resolutionLabel.equals("Source", ignoreCase = true)
+        for (ext in DOWNLOADED_VIDEO_EXTS) {
+            val exact = File(dir, "${base}_${resolutionLabel}.$ext")
+            if (exact.exists() && exact.isFile && exact.length() > 0L) return exact
+        }
+        if (isSourceOr1080) {
+            for (ext in DOWNLOADED_VIDEO_EXTS) {
+                val plain = File(dir, "$base.$ext")
+                if (plain.exists() && plain.isFile && plain.length() > 0L) return plain
+            }
         }
         // Check standard prefix ID (e.g., EP-01 / CLIP-102) if title starts with an episode/media code
         val codeMatch = EPISODE_CODE_REGEX.find(base)?.groupValues?.getOrNull(1)
-        if (!codeMatch.isNullOrBlank()) {
+        if (!codeMatch.isNullOrBlank() &&
+            (base.length == codeMatch.length || !base[codeMatch.length].isDigit())
+        ) {
             val files = dir.listFiles() ?: return null
             for (f in files) {
                 if (!f.isFile || f.length() <= 0L) continue
                 val n = f.name
-                if (n.endsWith(".temp", true) || n.endsWith(".part", true)) continue
-                if (n.startsWith(codeMatch, ignoreCase = true)) {
+                val extLower = f.extension.lowercase(Locale.US)
+                if (extLower !in DOWNLOADED_VIDEO_EXTS) continue
+                val matchesCodeWithBoundary = n.startsWith(codeMatch, ignoreCase = true) &&
+                    (n.length == codeMatch.length || !n[codeMatch.length].isDigit())
+                if (matchesCodeWithBoundary) {
                     if (n.contains("_${resolutionLabel}.", ignoreCase = true)) return f
-                    if (!n.contains(RES_SUFFIX_DOT_REGEX) && resolutionLabel == "1080P") {
+                    if (!n.contains(RES_SUFFIX_DOT_REGEX) && isSourceOr1080) {
                         return f
                     }
                 }

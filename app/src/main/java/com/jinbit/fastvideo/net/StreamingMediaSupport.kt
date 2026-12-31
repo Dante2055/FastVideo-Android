@@ -27,6 +27,7 @@ import androidx.media3.extractor.SeekMap
 import androidx.media3.extractor.TrackOutput
 import androidx.media3.extractor.mp4.Mp4Extractor
 import androidx.media3.extractor.ts.DefaultTsPayloadReaderFactory
+import com.jinbit.fastvideo.sniffer.MediaRequestPolicy
 import java.io.EOFException
 
 /**
@@ -41,8 +42,9 @@ object StreamingMediaSupport {
     private val DISGUISED_IMAGE_EXT = Regex("\\.(jpe?g|png|gif|bmp|webp|ico)(\\?.*)?$", RegexOption.IGNORE_CASE)
 
     fun buildDataSourceFactory(headers: Map<String, String>): DataSource.Factory {
+        val ua = MediaRequestPolicy.findHeader(headers, "User-Agent") ?: HttpClients.DEFAULT_UA
         val okFactory = OkHttpDataSource.Factory(HttpClients.shared)
-            .setUserAgent(headers["User-Agent"] ?: HttpClients.DEFAULT_UA)
+            .setUserAgent(ua)
             .setDefaultRequestProperties(headers.filterValues { it.isNotBlank() })
 
         return DataSource.Factory {
@@ -118,7 +120,11 @@ object StreamingMediaSupport {
                 !path.endsWith(".cmfv") &&
                 !path.endsWith(".cmfa") &&
                 !path.endsWith(".aac") &&
-                !path.endsWith(".mp3")
+                !path.endsWith(".mp3") &&
+                !path.endsWith(".vtt") &&
+                !path.endsWith(".srt") &&
+                !path.endsWith(".ass") &&
+                !path.endsWith(".ssa")
 
             if (shouldInspect) {
                 val buf = ByteArray(8192)
@@ -127,7 +133,18 @@ object StreamingMediaSupport {
                     val r = upstream.read(buf, totalRead, buf.size - totalRead)
                     if (r == C.RESULT_END_OF_INPUT || r <= 0) break
                     totalRead += r
-                    if (totalRead >= 188 * 4) break
+                    if (totalRead >= MpegTsSanitizer.TS_PACKET_SIZE * 3) {
+                        val notGif = !(buf[0] == 'G'.code.toByte() && buf[1] == 'I'.code.toByte() && buf[2] == 'F'.code.toByte())
+                        val alreadyTsAtZero = notGif &&
+                            buf[0] == 0x47.toByte() &&
+                            buf[MpegTsSanitizer.TS_PACKET_SIZE] == 0x47.toByte() &&
+                            buf[MpegTsSanitizer.TS_PACKET_SIZE * 2] == 0x47.toByte()
+                        val isClearNonTs = buf[0] == '#'.code.toByte() ||
+                            MediaRequestPolicy.hasVideoContainerSignature(buf, totalRead)
+                        if (alreadyTsAtZero || isClearNonTs || MpegTsSanitizer.findTsStartOffset(buf, totalRead) > 0) {
+                            break
+                        }
+                    }
                 }
                 if (totalRead > 0) {
                     val skip = MpegTsSanitizer.findTsStartOffset(buf, totalRead)
@@ -195,16 +212,21 @@ object StreamingMediaSupport {
         private val delegate: Mp4Extractor
     ) : Extractor {
         private val audioWrappers = ArrayList<AdtsUnpackingTrackOutput>(2)
+        private val videoWrappers = ArrayList<NonVclFilteringVideoTrackOutput>(2)
 
         override fun sniff(input: ExtractorInput): Boolean = delegate.sniff(input)
 
         override fun init(output: ExtractorOutput) {
             audioWrappers.clear()
+            videoWrappers.clear()
             delegate.init(object : ExtractorOutput {
                 override fun track(id: Int, type: Int): TrackOutput {
                     val downstream = output.track(id, type)
-                    if (type != C.TRACK_TYPE_AUDIO) return downstream
-                    return AdtsUnpackingTrackOutput(downstream).also { audioWrappers.add(it) }
+                    return when (type) {
+                        C.TRACK_TYPE_AUDIO -> AdtsUnpackingTrackOutput(downstream).also { audioWrappers.add(it) }
+                        C.TRACK_TYPE_VIDEO -> NonVclFilteringVideoTrackOutput(downstream).also { videoWrappers.add(it) }
+                        else -> downstream
+                    }
                 }
 
                 override fun endTracks() = output.endTracks()
@@ -218,12 +240,164 @@ object StreamingMediaSupport {
 
         override fun seek(position: Long, timeUs: Long) {
             for (w in audioWrappers) w.onSeek()
+            for (v in videoWrappers) v.onSeek()
             delegate.seek(position, timeUs)
         }
 
         override fun release() {
             audioWrappers.clear()
+            videoWrappers.clear()
             delegate.release()
+        }
+    }
+
+    /**
+     * Compatibility guard for local MP4 files that contain standalone VCL-less `AUD` (`nal_type=9`)
+     * or parameter-only samples (which trigger hardware error-concealment macroblock smearing on
+     * Qualcomm/MediaTek hardware decoders). Switches permanently to zero-copy [Mode.PASSTHROUGH]
+     * after the first 8 consecutive clean VCL video samples, adding zero overhead to normal files.
+     */
+    private class NonVclFilteringVideoTrackOutput(
+        private val downstream: TrackOutput
+    ) : TrackOutput {
+        private enum class Mode { PROBING, PASSTHROUGH, FILTERING }
+
+        private var mode = Mode.PROBING
+        private var mime: String? = null
+        private var cleanProbeCount = 0
+        private var buf = ByteArray(128 * 1024)
+        private var bufLen = 0
+        private val normalizer = AdtsAacSanitizer.AnnexBNalNormalizer(64 * 1024)
+        private val scratchPba = ParsableByteArray()
+
+        fun onSeek() {
+            bufLen = 0
+            normalizer.reset()
+        }
+
+        private fun ensureCapacity(extra: Int) {
+            val needed = bufLen + extra
+            if (needed <= buf.size) return
+            var cap = buf.size * 2
+            while (cap < needed) cap *= 2
+            buf = buf.copyOf(cap)
+        }
+
+        override fun format(format: Format) {
+            mime = format.sampleMimeType
+            if (!AdtsAacSanitizer.isAnnexBVideoMime(mime)) {
+                mode = Mode.PASSTHROUGH
+            }
+            downstream.format(format)
+        }
+
+        override fun sampleData(
+            input: DataReader,
+            length: Int,
+            allowEndOfInput: Boolean,
+            sampleDataPart: Int
+        ): Int {
+            if (mode == Mode.PASSTHROUGH) {
+                return downstream.sampleData(input, length, allowEndOfInput, sampleDataPart)
+            }
+            ensureCapacity(length)
+            val r = input.read(buf, bufLen, length)
+            if (r == C.RESULT_END_OF_INPUT) {
+                if (allowEndOfInput) return C.RESULT_END_OF_INPUT
+                throw EOFException()
+            }
+            bufLen += r
+            return r
+        }
+
+        override fun sampleData(data: ParsableByteArray, length: Int, sampleDataPart: Int) {
+            if (mode == Mode.PASSTHROUGH) {
+                downstream.sampleData(data, length, sampleDataPart)
+                return
+            }
+            ensureCapacity(length)
+            data.readBytes(buf, bufLen, length)
+            bufLen += length
+        }
+
+        override fun sampleMetadata(
+            timeUs: Long,
+            flags: Int,
+            size: Int,
+            offset: Int,
+            cryptoData: TrackOutput.CryptoData?
+        ) {
+            if (mode == Mode.PASSTHROUGH) {
+                downstream.sampleMetadata(timeUs, flags, size, offset, cryptoData)
+                return
+            }
+            if (size <= 0) {
+                bufLen = offset.coerceIn(0, bufLen)
+                return
+            }
+            val sampleStart = (bufLen - size - offset).coerceAtLeast(0)
+            val safeSize = size.coerceAtMost(bufLen - sampleStart)
+
+            if (cryptoData != null) {
+                mode = Mode.PASSTHROUGH
+                if (safeSize > 0) {
+                    scratchPba.reset(buf, sampleStart + safeSize)
+                    scratchPba.position = sampleStart
+                    downstream.sampleData(scratchPba, safeSize)
+                }
+                if (offset > 0 && sampleStart + safeSize + offset <= bufLen) {
+                    val tailStart = sampleStart + safeSize
+                    scratchPba.reset(buf, tailStart + offset)
+                    scratchPba.position = tailStart
+                    downstream.sampleData(scratchPba, offset)
+                }
+                bufLen = 0
+                downstream.sampleMetadata(timeUs, flags, safeSize, offset, cryptoData)
+                return
+            }
+
+            if (mode == Mode.PROBING) {
+                val hasVcl = AdtsAacSanitizer.containsVclNalUnit(mime, buf, sampleStart, safeSize)
+                if (!hasVcl) {
+                    mode = Mode.FILTERING
+                } else {
+                    cleanProbeCount++
+                    if (safeSize > 0) {
+                        scratchPba.reset(buf, sampleStart + safeSize)
+                        scratchPba.position = sampleStart
+                        downstream.sampleData(scratchPba, safeSize)
+                        downstream.sampleMetadata(timeUs, flags, safeSize, 0, null)
+                    }
+                    if (cleanProbeCount >= 8 && offset == 0) {
+                        mode = Mode.PASSTHROUGH
+                        bufLen = 0
+                        return
+                    }
+                    if (offset > 0 && bufLen >= offset) {
+                        System.arraycopy(buf, bufLen - offset, buf, 0, offset)
+                        bufLen = offset
+                    } else {
+                        bufLen = 0
+                    }
+                    return
+                }
+            }
+
+            // Mode.FILTERING: strip standalone AUD/Filler samples and coalesce non-VCL prefixes onto VCL frame
+            val norm = normalizer.normalizeSample(buf, sampleStart, safeSize, mime = mime ?: "video/avc")
+            if (norm != null) {
+                val outFlags = if (norm.isKeyframeVcl) (flags or C.BUFFER_FLAG_KEY_FRAME) else flags
+                scratchPba.reset(norm.bytes, norm.offset + norm.length)
+                scratchPba.position = norm.offset
+                downstream.sampleData(scratchPba, norm.length)
+                downstream.sampleMetadata(timeUs, outFlags, norm.length, 0, null)
+            }
+            if (offset > 0 && bufLen >= offset) {
+                System.arraycopy(buf, bufLen - offset, buf, 0, offset)
+                bufLen = offset
+            } else {
+                bufLen = 0
+            }
         }
     }
 
@@ -351,12 +525,23 @@ object StreamingMediaSupport {
             if (split != null) {
                 if (!formatDispatched) {
                     val baseFmt = pendingFormat ?: Format.Builder().setSampleMimeType(MimeTypes.AUDIO_AAC).build()
-                    val cleanFmt = baseFmt.buildUpon()
-                        .setSampleMimeType(MimeTypes.AUDIO_AAC)
-                        .setSampleRate(split.config.sampleRate)
-                        .setChannelCount(split.config.channelCount)
-                        .setInitializationData(listOf(split.config.csd0))
-                        .build()
+                    val existingCsd0 = baseFmt.initializationData.firstOrNull()
+                    // Preserve explicit >=5-byte HE-AAC SBR/PS AudioSpecificConfig from MP4 esds when present
+                    val hasExplicitExtendedAsc = existingCsd0 != null && existingCsd0.size >= 5
+                    val cleanFmt = if (hasExplicitExtendedAsc) {
+                        baseFmt.buildUpon()
+                            .setSampleMimeType(MimeTypes.AUDIO_AAC)
+                            .setSampleRate(if (baseFmt.sampleRate > 0) baseFmt.sampleRate else split.config.sampleRate)
+                            .setChannelCount(if (baseFmt.channelCount > 0) baseFmt.channelCount else split.config.channelCount)
+                            .build()
+                    } else {
+                        baseFmt.buildUpon()
+                            .setSampleMimeType(MimeTypes.AUDIO_AAC)
+                            .setSampleRate(split.config.sampleRate)
+                            .setChannelCount(split.config.channelCount)
+                            .setInitializationData(listOf(split.config.csd0))
+                            .build()
+                    }
                     downstream.format(cleanFmt)
                     formatDispatched = true
                 }

@@ -36,6 +36,7 @@ import com.jinbit.fastvideo.model.StoragePaths
 import com.jinbit.fastvideo.model.TaskStatus
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.launch
 import java.io.File
 import kotlin.math.hypot
@@ -57,6 +58,8 @@ class DownloadsViewController(
     private val rv: RecyclerView
     private val adapter = TaskAdapter()
     private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop
+    private var cachedStorageText: String = ""
+    private var lastStorageQueryAtMs: Long = 0L
 
     init {
         val topBar = LinearLayout(context).apply {
@@ -105,6 +108,7 @@ class DownloadsViewController(
         rv = RecyclerView(context).apply {
             layoutManager = LinearLayoutManager(context)
             adapter = this@DownloadsViewController.adapter
+            itemAnimator = null
             setPadding(dp(12), dp(10), dp(12), dp(16))
             clipToPadding = false
         }
@@ -120,8 +124,10 @@ class DownloadsViewController(
         rootView.addView(bodyFrame, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
 
         scope.launch {
-            DownloadRepository.tasks.collectLatest { list ->
-                adapter.submit(list)
+            combine(DownloadRepository.tasks, DownloadRepository.queuedOrder) { list, qOrder ->
+                list to qOrder
+            }.collectLatest { (list, qOrder) ->
+                adapter.submit(list, qOrder)
                 emptyView.visibility = if (list.isEmpty()) View.VISIBLE else View.GONE
                 tvFreeSpace.text = formatStorageLine()
             }
@@ -134,14 +140,14 @@ class DownloadsViewController(
     }
 
     fun refreshStorageLabel() {
-        tvFreeSpace.text = formatStorageLine()
+        tvFreeSpace.text = formatStorageLine(force = true)
     }
 
     fun refreshLanguageTexts() {
         tvHeaderTitle.text = tr("高速下载管理", "Downloads")
         val c = DownloadRepository.threadCount.value
         btnThreads.text = tr("⚡ $c 线程 ▾", "⚡ $c Threads ▾")
-        tvFreeSpace.text = formatStorageLine()
+        tvFreeSpace.text = formatStorageLine(force = true)
         emptyView.text = tr("暂无下载任务\n在浏览器嗅探面板点击「下载」即可开始", "No download tasks\nTap Download in the browser sniff sheet to start")
         adapter.notifyDataSetChanged()
     }
@@ -150,11 +156,18 @@ class DownloadsViewController(
         BrowserSheets.showThreadPickerPopover(context, anchorView = btnThreads)
     }
 
-    private fun formatStorageLine(): String {
+    private fun formatStorageLine(force: Boolean = false): String {
+        val now = System.currentTimeMillis()
+        if (!force && cachedStorageText.isNotEmpty() && now - lastStorageQueryAtMs < 3_000L) {
+            return cachedStorageText
+        }
         return try {
             val stat = StatFs(Environment.getExternalStorageDirectory().path)
             val free = StoragePaths.formatBytes(stat.availableBytes)
-            tr("Download/FastVideo · 剩余 $free", "Download/FastVideo · Free $free")
+            tr("Download/FastVideo · 剩余 $free", "Download/FastVideo · Free $free").also {
+                cachedStorageText = it
+                lastStorageQueryAtMs = now
+            }
         } catch (_: Exception) {
             "Download/FastVideo"
         }
@@ -167,9 +180,36 @@ class DownloadsViewController(
 
     private inner class TaskAdapter : RecyclerView.Adapter<TaskViewHolder>() {
         private var items: List<DownloadTask> = emptyList()
+        private var queuedRankById: Map<String, Int> = emptyMap()
 
-        fun submit(newItems: List<DownloadTask>) {
+        init {
+            setHasStableIds(true)
+        }
+
+        override fun getItemId(position: Int): Long {
+            val s = items[position].id
+            var h = -3750763034362895579L // 64-bit FNV-1a offset basis
+            for (i in s.indices) {
+                h = (h xor s[i].code.toLong()) * 1099511628211L
+            }
+            return h
+        }
+
+        fun submit(newItems: List<DownloadTask>, queuedOrder: List<String>) {
             items = newItems
+            val rankMap = HashMap<String, Int>()
+            queuedOrder.forEachIndexed { idx, id ->
+                rankMap[id] = idx + 1
+            }
+            // Fallback rank for newly-inserted QUEUED tasks in the brief window before Service diff emits
+            val unrankedQueued = newItems
+                .filter { it.status == TaskStatus.QUEUED && !rankMap.containsKey(it.id) }
+                .sortedBy { it.createdAt }
+            var nextRank = rankMap.size + 1
+            for (t in unrankedQueued) {
+                rankMap[t.id] = nextRank++
+            }
+            queuedRankById = rankMap
             notifyDataSetChanged()
         }
 
@@ -191,7 +231,8 @@ class DownloadsViewController(
         override fun getItemCount(): Int = items.size
 
         override fun onBindViewHolder(holder: TaskViewHolder, position: Int) {
-            holder.bind(items[position])
+            val task = items[position]
+            holder.bind(task, queuedRank = queuedRankById[task.id] ?: 1)
         }
     }
 
@@ -393,7 +434,20 @@ class DownloadsViewController(
             return lx in startX..endX
         }
 
-        fun bind(task: DownloadTask) {
+        private fun stylePrimaryButton(bgHex: String, textColor: Int, enabled: Boolean = true) {
+            btnPrimary.isEnabled = enabled
+            btnPrimary.isClickable = enabled
+            btnPrimary.setTextColor(textColor)
+            (btnPrimary.background as? GradientDrawable)?.setColor(Color.parseColor(bgHex))
+                ?: run {
+                    btnPrimary.background = GradientDrawable().apply {
+                        setColor(Color.parseColor(bgHex))
+                        cornerRadius = dp(8).toFloat()
+                    }
+                }
+        }
+
+        fun bind(task: DownloadTask, queuedRank: Int) {
             btnDelete.text = tr("删除", "Delete")
             val baseTitle = "[${task.resolutionLabel}] ${task.title}"
             val originUrl = task.effectivePageUrl
@@ -409,6 +463,14 @@ class DownloadsViewController(
 
             card.isLongClickable = true
             card.setOnLongClickListener {
+                val snapshot = DownloadRepository.tasks.value
+                val activeDlCount = snapshot.count { it.status == TaskStatus.DOWNLOADING }
+                val maxAllowed = DownloadRepository.maxConcurrentDownloads.value
+                val canJumpQueue = task.status == TaskStatus.QUEUED ||
+                    ((task.status == TaskStatus.PAUSED || task.status == TaskStatus.FAILED) && activeDlCount >= maxAllowed)
+                val resumableCnt = snapshot.count { it.status == TaskStatus.PAUSED || it.status == TaskStatus.FAILED }
+                val pausableCnt = snapshot.count { it.status == TaskStatus.DOWNLOADING || it.status == TaskStatus.QUEUED }
+
                 BrowserSheets.showDownloadTaskActionsPopover(
                     context = context,
                     anchorView = tvTitle,
@@ -417,18 +479,73 @@ class DownloadsViewController(
                     onOpenOrigin = {
                         if (originUrl.isNotBlank()) onOpenPageUrl(originUrl)
                     },
+                    onPrioritize = if (canJumpQueue) {
+                        {
+                            DownloadService.prioritizeById(context, task.id)
+                            Toast.makeText(
+                                context,
+                                tr("已插队优先下载", "Prioritized download"),
+                                Toast.LENGTH_SHORT
+                            ).show()
+                        }
+                    } else null,
+                    resumableCount = resumableCnt,
+                    onResumeAll = {
+                        DownloadService.resumeAll(context)
+                        Toast.makeText(
+                            context,
+                            tr("已恢复 $resumableCnt 个任务至下载队列", "Resumed $resumableCnt tasks"),
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    },
+                    pausableCount = pausableCnt,
+                    onPauseAll = {
+                        DownloadService.pauseAll(context)
+                        Toast.makeText(
+                            context,
+                            tr("已暂停全部 $pausableCnt 个下载与排队任务", "Paused all $pausableCnt tasks"),
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    },
                     onDeleteWithFile = {
-                        DownloadService.cancel(context, task.id)
+                        DownloadService.cancel(context, task.id, deleteFile = true)
                     },
                     onRemoveRecordOnly = {
-                        DownloadRepository.removeTask(task.id, deleteFile = false)
+                        DownloadService.cancel(context, task.id, deleteFile = false)
                     }
                 )
                 true
             }
 
             when (task.status) {
-                TaskStatus.DOWNLOADING, TaskStatus.QUEUED, TaskStatus.MUXING -> {
+                TaskStatus.QUEUED -> {
+                    val hasProgress = task.completedSegments > 0 || task.downloadedBytes > 0L
+                    if (hasProgress) {
+                        val segStr = when {
+                            task.totalSegments > 0 ->
+                                tr("已存 ${task.completedSegments}/${task.totalSegments}片 · ", "Saved ${task.completedSegments}/${task.totalSegments} · ")
+                            task.downloadedBytes > 0L ->
+                                tr("已存 ${StoragePaths.formatBytes(task.downloadedBytes)} · ", "Saved ${StoragePaths.formatBytes(task.downloadedBytes)} · ")
+                            else -> ""
+                        }
+                        tvStatus.text = tr(
+                            "${task.progressPercent}% · ${segStr}排队等待中 (#$queuedRank)",
+                            "${task.progressPercent}% · ${segStr}Queued (#$queuedRank)"
+                        )
+                    } else {
+                        tvStatus.text = tr(
+                            "排队等待中 (#$queuedRank) · 前序任务完成后自动开始",
+                            "Queued (#$queuedRank) · Waiting for free slot"
+                        )
+                    }
+                    tvStatus.setTextColor(Color.parseColor("#0284C7"))
+                    stylePrimaryButton("#18B368", Color.WHITE, enabled = true)
+                    btnPrimary.text = tr("暂停", "Pause")
+                    btnPrimary.setOnClickListener { DownloadService.pause(context, task.id) }
+                    card.setOnClickListener(null)
+                    card.isClickable = false
+                }
+                TaskStatus.DOWNLOADING -> {
                     val segStr = if (task.totalSegments > 0) {
                         tr("${task.completedSegments}/${task.totalSegments}片 · ", "${task.completedSegments}/${task.totalSegments} · ")
                     } else ""
@@ -447,16 +564,30 @@ class DownloadsViewController(
                             }
                         )
                     } else {
-                        val spd = when {
-                            task.status == TaskStatus.MUXING -> tr("混流封装 MP4 中...", "Muxing MP4...")
-                            task.speedBytesPerSec > 0L -> StoragePaths.formatBytes(task.speedBytesPerSec) + "/s"
-                            else -> tr("连接续传中...", "Connecting...")
+                        val spd = if (task.speedBytesPerSec > 0L) {
+                            StoragePaths.formatBytes(task.speedBytesPerSec) + "/s"
+                        } else {
+                            tr("连接续传中...", "Connecting...")
                         }
                         tvStatus.text = "${task.progressPercent}% · $segStr$dlStr$spd"
                         tvStatus.setTextColor(Color.parseColor("#18B368"))
                     }
+                    stylePrimaryButton("#18B368", Color.WHITE, enabled = true)
                     btnPrimary.text = tr("暂停", "Pause")
                     btnPrimary.setOnClickListener { DownloadService.pause(context, task.id) }
+                    card.setOnClickListener(null)
+                    card.isClickable = false
+                }
+                TaskStatus.MUXING -> {
+                    val segStr = if (task.totalSegments > 0) {
+                        tr("${task.completedSegments}/${task.totalSegments}片 · ", "${task.completedSegments}/${task.totalSegments} · ")
+                    } else ""
+                    val hint = task.statusHint.ifBlank { tr("混流封装 MP4 中...", "Muxing MP4...") }
+                    tvStatus.text = "${task.progressPercent}% · $segStr$hint"
+                    tvStatus.setTextColor(Color.parseColor("#18B368"))
+                    btnPrimary.setOnClickListener(null)
+                    stylePrimaryButton("#E2E8F0", Color.parseColor("#64748B"), enabled = false)
+                    btnPrimary.text = tr("封装中", "Muxing")
                     card.setOnClickListener(null)
                     card.isClickable = false
                 }
@@ -469,8 +600,9 @@ class DownloadsViewController(
                         "Paused (${task.progressPercent}%) · ${segStr}${StoragePaths.formatBytes(task.downloadedBytes)}"
                     )
                     tvStatus.setTextColor(Color.parseColor("#E08A1E"))
+                    stylePrimaryButton("#18B368", Color.WHITE, enabled = true)
                     btnPrimary.text = tr("继续", "Resume")
-                    btnPrimary.setOnClickListener { DownloadService.enqueueAndStart(context, task) }
+                    btnPrimary.setOnClickListener { DownloadService.resumeById(context, task.id) }
                     card.setOnClickListener(null)
                     card.isClickable = false
                 }
@@ -489,7 +621,8 @@ class DownloadsViewController(
                         btnPrimary.text = tr("重试", "Retry")
                     }
                     tvStatus.setTextColor(Color.parseColor("#D9383A"))
-                    btnPrimary.setOnClickListener { DownloadService.enqueueAndStart(context, task) }
+                    stylePrimaryButton("#18B368", Color.WHITE, enabled = true)
+                    btnPrimary.setOnClickListener { DownloadService.resumeById(context, task.id) }
                     card.setOnClickListener(null)
                     card.isClickable = false
                 }
@@ -498,6 +631,7 @@ class DownloadsViewController(
                     val sz = StoragePaths.formatBytes(if (f.exists()) f.length() else task.downloadedBytes)
                     tvStatus.text = tr("✓ 已完成 · $sz", "✓ Done · $sz")
                     tvStatus.setTextColor(Color.parseColor("#18B368"))
+                    stylePrimaryButton("#18B368", Color.WHITE, enabled = true)
                     btnPrimary.text = tr("▶ 播放", "▶ Play")
                     val playAction = View.OnClickListener {
                         if (f.exists()) {
@@ -517,10 +651,10 @@ class DownloadsViewController(
                     anchorView = btnDelete,
                     taskTitle = task.title,
                     onDeleteWithFile = {
-                        DownloadService.cancel(context, task.id)
+                        DownloadService.cancel(context, task.id, deleteFile = true)
                     },
                     onRemoveRecordOnly = {
-                        DownloadRepository.removeTask(task.id, deleteFile = false)
+                        DownloadService.cancel(context, task.id, deleteFile = false)
                     }
                 )
             }

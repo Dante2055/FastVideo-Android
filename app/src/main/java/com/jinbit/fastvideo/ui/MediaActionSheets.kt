@@ -127,6 +127,11 @@ internal object MediaActionSheets {
         taskTitle: String,
         originUrl: String,
         onOpenOrigin: () -> Unit,
+        onPrioritize: (() -> Unit)? = null,
+        resumableCount: Int = 0,
+        onResumeAll: (() -> Unit)? = null,
+        pausableCount: Int = 0,
+        onPauseAll: (() -> Unit)? = null,
         onDeleteWithFile: () -> Unit,
         onRemoveRecordOnly: () -> Unit
     ) {
@@ -141,6 +146,27 @@ internal object MediaActionSheets {
             }, LinearLayout.LayoutParams(MATCH_PARENT, dp(1, context)).apply {
                 bottomMargin = dp(4, context)
             })
+
+            if (onPrioritize != null) {
+                outer.addView(buildCompactMenuRow(context, SheetIconKind.PIN_TOP, "#18B368", "#E6F8EE", tr("优先下载（插队）", "Download Now (Jump Queue)")) {
+                    session.dismiss()
+                    onPrioritize()
+                })
+            }
+
+            if (onResumeAll != null && resumableCount > 0) {
+                outer.addView(buildCompactMenuRow(context, SheetIconKind.PLAY_TRIANGLE, "#18B368", "#E6F8EE", tr("全部继续 ($resumableCount)", "Resume All ($resumableCount)")) {
+                    session.dismiss()
+                    onResumeAll()
+                })
+            }
+
+            if (onPauseAll != null && pausableCount > 0) {
+                outer.addView(buildCompactMenuRow(context, SheetIconKind.PAUSE_BARS, "#D97706", "#FEF3C7", tr("全部暂停 ($pausableCount)", "Pause All ($pausableCount)")) {
+                    session.dismiss()
+                    onPauseAll()
+                })
+            }
 
             if (originUrl.isNotBlank()) {
                 outer.addView(buildCompactMenuRow(context, SheetIconKind.HOME_TAB, "#18B368", "#E6F8EE", tr("打开来源网页", "Open Source Page")) {

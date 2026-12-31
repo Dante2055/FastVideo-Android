@@ -13,6 +13,7 @@ import java.io.DataOutputStream
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
+import java.io.IOException
 import java.util.concurrent.ConcurrentHashMap
 
 /**
@@ -60,13 +61,15 @@ object VideoLibraryStore {
                 val savedAtMs = dis.readLong()
                 val maxDateAdded = dis.readLong()
 
-                val rootCount = dis.readInt().coerceIn(0, 64)
+                val rootCount = dis.readInt()
+                if (rootCount !in 0..256) throw IOException("Invalid rootCount: $rootCount")
                 val roots = HashSet<String>(rootCount)
                 repeat(rootCount) {
                     roots.add(dis.readUTF())
                 }
 
-                val dirCount = dis.readInt().coerceIn(0, 4096)
+                val dirCount = dis.readInt()
+                if (dirCount !in 0..16_384) throw IOException("Invalid dirCount: $dirCount")
                 val dirMtimes = LinkedHashMap<String, Long>(dirCount)
                 repeat(dirCount) {
                     val dPath = dis.readUTF()
@@ -74,7 +77,8 @@ object VideoLibraryStore {
                     dirMtimes[dPath] = mtime
                 }
 
-                val videoCount = dis.readInt().coerceIn(0, 50_000)
+                val videoCount = dis.readInt()
+                if (videoCount !in 0..100_000) throw IOException("Invalid videoCount: $videoCount")
                 val list = ArrayList<LocalVideoItem>(videoCount)
                 repeat(videoCount) {
                     val absPath = dis.readUTF()
@@ -205,10 +209,14 @@ object VideoLibraryStore {
         if (snap.videos.isEmpty()) return null
         val folderAbs = folder.absolutePath
         val folderCanon = try { folder.canonicalPath } catch (_: Exception) { folderAbs }
+        val savedMtime = snap.knownDirMtimes[folderCanon] ?: snap.knownDirMtimes[folderAbs]
+        if (savedMtime == null || folder.lastModified() != savedMtime) {
+            return null
+        }
         val out = ArrayList<LocalVideoItem>()
         for (v in snap.videos) {
             val parentPath = v.file.parent ?: continue
-            if (parentPath == folderAbs || parentPath == folderCanon) {
+            if ((parentPath == folderAbs || parentPath == folderCanon) && v.file.exists()) {
                 out.add(v)
             }
         }

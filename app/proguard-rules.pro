@@ -1,8 +1,12 @@
-# Preserve WebView JavascriptInterface bridge methods
--keepattributes JavascriptInterface,*Annotation*,SourceFile,LineNumberTable
+# Preserve WebView JavascriptInterface bridge classes (must remain public) & methods
+-keepattributes *Annotation*,SourceFile,LineNumberTable
 -renamesourcefileattribute SourceFile
 
--keepclassmembers class * {
+-keep public class * {
+    @android.webkit.JavascriptInterface <methods>;
+}
+
+-keepclassmembers public class * {
     @android.webkit.JavascriptInterface <methods>;
 }
 

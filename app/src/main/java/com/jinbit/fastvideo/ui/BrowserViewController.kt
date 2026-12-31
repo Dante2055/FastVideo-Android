@@ -2,6 +2,7 @@ package com.jinbit.fastvideo.ui
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
@@ -59,6 +60,7 @@ import com.jinbit.fastvideo.download.DownloadRepository
 import com.jinbit.fastvideo.model.BookmarkItem
 import com.jinbit.fastvideo.model.SniffedMediaGroup
 import com.jinbit.fastvideo.model.StoragePaths
+import com.jinbit.fastvideo.net.DesktopSitePolicy
 import com.jinbit.fastvideo.net.HttpClients
 import com.jinbit.fastvideo.sniffer.AdBlocker
 import com.jinbit.fastvideo.sniffer.HlsSniffer
@@ -71,7 +73,7 @@ class BrowserViewController(
 ) {
 
     @Keep
-    private inner class FastVideoJsBridge(
+    inner class FastVideoJsBridge(
         private val sniffer: HlsSniffer,
         private val tabProvider: () -> TabSession
     ) {
@@ -87,11 +89,66 @@ class BrowserViewController(
         }
 
         @JavascriptInterface
+        fun onEncryptedMediaDetected(pageUrl: String?) {
+            sniffer.onEncryptedMediaDetected(pageUrl.orEmpty())
+        }
+
+        @JavascriptInterface
+        fun onHlsManifestFetched(
+            manifestUrl: String?,
+            manifestText: String?,
+            pageUrl: String?,
+            pageTitle: String?
+        ) {
+            if (manifestUrl.isNullOrBlank() || manifestText.isNullOrBlank()) return
+            sniffer.onInlineHlsManifest(
+                manifestUrl = manifestUrl,
+                manifestText = manifestText,
+                pageUrl = pageUrl.orEmpty(),
+                pageTitle = pageTitle
+            )
+        }
+
+        @JavascriptInterface
+        fun onSubtitleDetected(
+            subUrl: String?,
+            label: String?,
+            language: String?,
+            isDefault: Boolean,
+            inlineText: String?,
+            kind: String?,
+            pageUrl: String?
+        ) {
+            sniffer.onDomSubtitleDetected(
+                subUrl = subUrl.orEmpty(),
+                label = label.orEmpty(),
+                language = language.orEmpty(),
+                isDefault = isDefault,
+                inlineText = inlineText,
+                pageUrl = pageUrl.orEmpty(),
+                kind = kind.orEmpty()
+            )
+        }
+
+        @JavascriptInterface
         fun onPageMeta(pageUrl: String?, pageTitle: String?, thumbUrl: String?, cctvGuid: String?) {
-            val tabRef = tabProvider()
-            val u = pageUrl.orEmpty()
-            if (u.isNotBlank()) {
-                mainHandler.post {
+            val u = pageUrl.orEmpty().trim()
+            val titleClean = pageTitle?.trim().orEmpty()
+            val thumbClean = thumbUrl?.trim()
+            val guidClean = cctvGuid?.trim()
+            mainHandler.post {
+                val tabRef = runCatching { tabProvider() }.getOrNull() ?: return@post
+                if (tabs.none { it.id == tabRef.id } || tabRef.isHomeVisible) return@post
+                val activeWebUrl = tabRef.webView.url?.trim().orEmpty()
+                if (u.isNotBlank() && activeWebUrl.isNotBlank() && activeWebUrl != "about:blank") {
+                    val uDom = DesktopSitePolicy.domainKeyOf(u)
+                    val webDom = DesktopSitePolicy.domainKeyOf(activeWebUrl)
+                    if (uDom != null && webDom != null && uDom != webDom) {
+                        // Ignore metadata reported from cross-origin child iframes
+                        return@post
+                    }
+                }
+                if (u.isNotBlank()) {
                     if (u != tabRef.currentUrl) {
                         val nextKey = pageDismissKey(u)
                         if (nextKey != tabRef.lastSniffPageKey) {
@@ -107,29 +164,43 @@ class BrowserViewController(
                             updateBookmarkStarUi()
                         }
                     }
+                    if (titleClean.isNotBlank()) {
+                        tabRef.currentTitle = titleClean
+                    }
+                    sniffer.updatePageMetadata(u, titleClean, thumbClean)
+                } else {
+                    if (titleClean.isNotBlank()) {
+                        tabRef.currentTitle = titleClean
+                    }
+                    sniffer.updatePageMetadata(tabRef.currentUrl, titleClean, thumbClean)
                 }
-            }
-            sniffer.updatePageMetadata(u, pageTitle, thumbUrl)
-            if (!cctvGuid.isNullOrBlank()) {
-                sniffer.inspectCctvPid(cctvGuid, u, pageTitle)
+                if (!guidClean.isNullOrBlank()) {
+                    sniffer.inspectCctvPid(guidClean, u.ifBlank { tabRef.currentUrl }, titleClean)
+                }
             }
         }
     }
 
-    private inner class TabSession(
+    inner class TabSession(
         val id: Int,
         val webView: WebView,
         val sniffer: HlsSniffer,
         var isHomeVisible: Boolean = true,
         var isLoading: Boolean = false,
-        var currentUrl: String = "",
-        var currentTitle: String = tr("起始页", "Start Page"),
+        @Volatile var currentUrl: String = "",
+        @Volatile var currentTitle: String = tr("起始页", "Start Page"),
         var pendingLoadUrl: String = "",
         var pageStartedForLoad: Boolean = false,
         var autoRetryCount: Int = 0,
         var connectWatchdog: Runnable? = null,
+        var errorRetryRunnable: Runnable? = null,
+        var customFullscreenView: View? = null,
+        var customFullscreenCallback: WebChromeClient.CustomViewCallback? = null,
         var isSniffBarDismissed: Boolean = false,
-        var lastSniffPageKey: String = ""
+        var lastSniffPageKey: String = "",
+        var isDesktopMode: Boolean = false,
+        var lastRequestedEntryUrl: String = "",
+        val notifiedEncryptedDomains: HashSet<String> = HashSet()
     )
 
     private enum class AddressActionState { RELOAD, STOP, GO }
@@ -185,6 +256,7 @@ class BrowserViewController(
     private var isBrowserNavSelected: Boolean = true
 
     private lateinit var topBar: LinearLayout
+    private lateinit var tvDesktopBadge: TextView
     private lateinit var urlInput: EditText
     private lateinit var btnClearUrl: ImageView
     private lateinit var btnReload: ImageView
@@ -206,6 +278,7 @@ class BrowserViewController(
     private lateinit var tvHomeAddBm: TextView
     private lateinit var floatingSniffBar: LinearLayout
     private lateinit var tvFloatingSniffText: TextView
+    private lateinit var fullscreenCustomContainer: FrameLayout
     private var activeSniffSheet: SniffBottomSheet? = null
     private val stopRefreshSpinnerRunnable = Runnable {
         if (::swipeRefresh.isInitialized && swipeRefresh.isRefreshing) {
@@ -246,7 +319,8 @@ class BrowserViewController(
         val btnHome = toolbarVectorBtn(ToolbarIconKind.HOME, widthDp = 42, contentDesc = tr("主页", "Home")) {
             dismissUrlInputAndKeyboard()
             val tab = currentTab() ?: return@toolbarVectorBtn
-            tab.connectWatchdog?.let { mainHandler.removeCallbacks(it) }
+            exitTabCustomFullscreen(tab)
+            cancelTabTimers(tab)
             tab.pendingLoadUrl = ""
             tab.webView.stopLoading()
             tab.isLoading = false
@@ -332,7 +406,7 @@ class BrowserViewController(
                         val tab = currentTab() ?: return@setOnClickListener
                         if (tab.isHomeVisible) return@setOnClickListener
                         if (tab.isLoading) {
-                            tab.connectWatchdog?.let { mainHandler.removeCallbacks(it) }
+                            cancelTabTimers(tab)
                             tab.pendingLoadUrl = ""
                             tab.webView.stopLoading()
                             tab.isLoading = false
@@ -348,6 +422,29 @@ class BrowserViewController(
             }
         }
 
+        tvDesktopBadge = TextView(context).apply {
+            text = "PC"
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+            typeface = Typeface.DEFAULT_BOLD
+            includeFontPadding = false
+            setTextColor(Color.parseColor("#0284C7"))
+            gravity = Gravity.CENTER
+            setPadding(dp(6), dp(3), dp(6), dp(3))
+            background = GradientDrawable().apply {
+                setColor(Color.parseColor("#E0F2FE"))
+                cornerRadius = dp(6).toFloat()
+                setStroke(dp(1), Color.parseColor("#7DD3FC"))
+            }
+            visibility = View.GONE
+            setOnClickListener { showBrowserMenu() }
+        }
+
+        addressBox.addView(
+            tvDesktopBadge,
+            LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply {
+                rightMargin = dp(6)
+            }
+        )
         addressBox.addView(urlInput, LinearLayout.LayoutParams(0, MATCH_PARENT, 1f))
         addressBox.addView(btnClearUrl, LinearLayout.LayoutParams(dp(34), dp(42)))
         addressBox.addView(btnReload, LinearLayout.LayoutParams(dp(42), dp(42)))
@@ -502,6 +599,34 @@ class BrowserViewController(
 
         pageCol.addView(contentStack, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
         rootView.addView(pageCol, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+
+        fullscreenCustomContainer = FrameLayout(context).apply {
+            setBackgroundColor(Color.BLACK)
+            visibility = View.GONE
+            isClickable = true
+        }
+        rootView.addView(fullscreenCustomContainer, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+    }
+
+    private fun cancelTabTimers(tab: TabSession) {
+        tab.connectWatchdog?.let { mainHandler.removeCallbacks(it) }
+        tab.connectWatchdog = null
+        tab.errorRetryRunnable?.let { mainHandler.removeCallbacks(it) }
+        tab.errorRetryRunnable = null
+    }
+
+    private fun exitTabCustomFullscreen(tab: TabSession) {
+        val customView = tab.customFullscreenView
+        val cb = tab.customFullscreenCallback
+        tab.customFullscreenView = null
+        tab.customFullscreenCallback = null
+        if (customView != null && ::fullscreenCustomContainer.isInitialized) {
+            fullscreenCustomContainer.removeView(customView)
+            if (fullscreenCustomContainer.childCount == 0) {
+                fullscreenCustomContainer.visibility = View.GONE
+            }
+        }
+        runCatching { cb?.onCustomViewHidden() }
     }
 
     private fun triggerReloadActiveTab(showSwipeSpinner: Boolean) {
@@ -514,7 +639,7 @@ class BrowserViewController(
             return
         }
         mainHandler.removeCallbacks(stopRefreshSpinnerRunnable)
-        tab.connectWatchdog?.let { mainHandler.removeCallbacks(it) }
+        cancelTabTimers(tab)
         tab.isLoading = true
         tab.pendingLoadUrl = tab.currentUrl
         tab.pageStartedForLoad = false
@@ -536,6 +661,10 @@ class BrowserViewController(
         btnClearUrl.visibility = if (hasFocus && hasText) View.VISIBLE else View.GONE
 
         val tab = currentTab()
+        if (::tvDesktopBadge.isInitialized) {
+            val showPc = !hasFocus && tab != null && !tab.isHomeVisible && tab.isDesktopMode
+            tvDesktopBadge.visibility = if (showPc) View.VISIBLE else View.GONE
+        }
         val nextState = when {
             hasFocus -> AddressActionState.GO
             tab != null && !tab.isHomeVisible && tab.isLoading -> AddressActionState.STOP
@@ -728,7 +857,30 @@ class BrowserViewController(
     @SuppressLint("SetJavaScriptEnabled", "ClickableViewAccessibility")
     private fun createNewTab(initialUrl: String?, switchToIt: Boolean) {
         lateinit var tabRef: TabSession
-        val sniffer = HlsSniffer { groups, latest ->
+        val sniffer = HlsSniffer(
+            onEncryptedStreamDetected = {
+                mainHandler.postDelayed({
+                    if (currentTab()?.id == tabRef.id &&
+                        !tabRef.isHomeVisible &&
+                        tabRef.sniffer.getGroups().isEmpty() &&
+                        tabRef.sniffer.isEncryptedStreamDetected()
+                    ) {
+                        val domKey = DesktopSitePolicy.domainKeyOf(tabRef.currentUrl)
+                            ?: pageDismissKey(tabRef.currentUrl)
+                        if (domKey.isNotBlank() && tabRef.notifiedEncryptedDomains.add(domKey)) {
+                            Toast.makeText(
+                                context,
+                                tr(
+                                    "当前视频受站点加密保护，仅支持网页观看，暂不支持下载",
+                                    "Video is encrypted by site (online playback only, download unsupported)"
+                                ),
+                                Toast.LENGTH_LONG
+                            ).show()
+                        }
+                    }
+                }, 900L)
+            }
+        ) { groups, latest ->
             mainHandler.post {
                 if (currentTab()?.id == tabRef.id) {
                     updateSniffIndicators(groups, latest != null)
@@ -770,9 +922,43 @@ class BrowserViewController(
 
         wv.webViewClient = object : WebViewClient() {
             override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
-                val target = request.url?.toString().orEmpty()
+                val target = request.url?.toString()?.trim().orEmpty()
+                if (target.isEmpty()) return false
+                val isHttp = target.startsWith("http://", ignoreCase = true) ||
+                    target.startsWith("https://", ignoreCase = true)
+                if (!isHttp) {
+                    if (target.startsWith("about:", ignoreCase = true)) return false
+                    if (target.startsWith("intent://", ignoreCase = true) && !AdBlocker.enabled) {
+                        val fallbackUrl = runCatching {
+                            Intent.parseUri(target, Intent.URI_INTENT_SCHEME)
+                                .getStringExtra("browser_fallback_url")
+                        }.getOrNull()?.trim().orEmpty()
+                        if ((fallbackUrl.startsWith("http://", ignoreCase = true) ||
+                                fallbackUrl.startsWith("https://", ignoreCase = true)) &&
+                            request.isForMainFrame
+                        ) {
+                            loadUrlInTab(tabRef, fallbackUrl, resetRetry = true, inheritDesktop = tabRef.isDesktopMode)
+                        }
+                    }
+                    return true
+                }
                 if (AdBlocker.shouldBlockNavigation(tabRef.currentUrl, target)) {
                     return true
+                }
+                if (request.isForMainFrame) {
+                    if (!request.isRedirect) {
+                        tabRef.lastRequestedEntryUrl = target
+                    }
+                    val wantDesktop = DesktopSitePolicy.shouldUseDesktopMode(
+                        targetUrl = target,
+                        savedDesktopDomains = DownloadRepository.getDesktopSiteDomains(),
+                        inheritFromActiveDesktopTab = tabRef.isDesktopMode
+                    )
+                    if (wantDesktop != tabRef.isDesktopMode) {
+                        applyTabDesktopMode(tabRef, wantDesktop)
+                        loadUrlInTab(tabRef, target, resetRetry = true, inheritDesktop = wantDesktop)
+                        return true
+                    }
                 }
                 return false
             }
@@ -784,7 +970,9 @@ class BrowserViewController(
                     return AdBlocker.emptyResponse(reqUrl)
                 }
                 val reqHeaders = request.requestHeaders
-                if (MediaRequestPolicy.classifyRequest(reqUrl, reqHeaders) != MediaRequestPolicy.CandidateKind.NONE) {
+                if (MediaRequestPolicy.isLikelyEncryptedMediaRequest(reqUrl)) {
+                    sniffer.onEncryptedMediaDetected(tabRef.currentUrl)
+                } else if (MediaRequestPolicy.classifyRequest(reqUrl, reqHeaders) != MediaRequestPolicy.CandidateKind.NONE) {
                     sniffer.inspectCandidateUrl(
                         candidateUrl = reqUrl,
                         pageUrl = tabRef.currentUrl,
@@ -800,8 +988,19 @@ class BrowserViewController(
                 if (u == "about:blank" && tabRef.pendingLoadUrl.isNotBlank() && !tabRef.pageStartedForLoad) {
                     return
                 }
-                tabRef.connectWatchdog?.let { mainHandler.removeCallbacks(it) }
-                if ((u.startsWith("http://") || u.startsWith("https://")) && u != tabRef.currentUrl) {
+                cancelTabTimers(tabRef)
+                val isHttp = u.startsWith("http://", ignoreCase = true) || u.startsWith("https://", ignoreCase = true)
+                if (isHttp && tabRef.pendingLoadUrl.isBlank()) {
+                    val wantDesktop = DesktopSitePolicy.shouldUseDesktopMode(
+                        targetUrl = u,
+                        savedDesktopDomains = DownloadRepository.getDesktopSiteDomains(),
+                        inheritFromActiveDesktopTab = false
+                    )
+                    if (wantDesktop != tabRef.isDesktopMode) {
+                        applyTabDesktopMode(tabRef, wantDesktop)
+                    }
+                }
+                if (isHttp && u != tabRef.currentUrl) {
                     tabRef.currentTitle = ""
                 }
                 val nextKey = pageDismissKey(u)
@@ -821,7 +1020,7 @@ class BrowserViewController(
                     updateUrlActionIcons(false)
                     updateBookmarkStarUi()
                 }
-                injectMediaHookJs(view, runInitialSweep = false)
+                injectMediaHookJs(view, runInitialSweep = false, desktopMode = tabRef.isDesktopMode)
             }
 
             override fun onReceivedError(
@@ -841,15 +1040,24 @@ class BrowserViewController(
                     else -> false
                 }
                 if (transient &&
-                    (failedUrl.startsWith("http://") || failedUrl.startsWith("https://")) &&
+                    (failedUrl.startsWith("http://", ignoreCase = true) || failedUrl.startsWith("https://", ignoreCase = true)) &&
                     tabRef.autoRetryCount < 1
                 ) {
                     tabRef.autoRetryCount++
-                    mainHandler.postDelayed({
-                        if (!tabRef.isHomeVisible) {
-                            loadUrlInTab(tabRef, failedUrl, resetRetry = false)
+                    tabRef.errorRetryRunnable?.let { mainHandler.removeCallbacks(it) }
+                    val retryTask = Runnable {
+                        tabRef.errorRetryRunnable = null
+                        if (!tabRef.isHomeVisible && tabs.any { it.id == tabRef.id }) {
+                            loadUrlInTab(
+                                tab = tabRef,
+                                url = failedUrl,
+                                resetRetry = false,
+                                inheritDesktop = tabRef.isDesktopMode
+                            )
                         }
-                    }, 350L)
+                    }
+                    tabRef.errorRetryRunnable = retryTask
+                    mainHandler.postDelayed(retryTask, 350L)
                 }
             }
 
@@ -859,6 +1067,7 @@ class BrowserViewController(
                     return
                 }
                 tabRef.connectWatchdog?.let { mainHandler.removeCallbacks(it) }
+                tabRef.connectWatchdog = null
                 tabRef.pendingLoadUrl = ""
                 tabRef.currentUrl = u
                 tabRef.isLoading = false
@@ -874,7 +1083,7 @@ class BrowserViewController(
                     updateUrlActionIcons(urlInput.hasFocus())
                     updateBookmarkStarUi()
                 }
-                injectMediaHookJs(view, runInitialSweep = true)
+                injectMediaHookJs(view, runInitialSweep = true, desktopMode = tabRef.isDesktopMode)
             }
         }
 
@@ -892,6 +1101,9 @@ class BrowserViewController(
                 if (currentTab()?.id == tabRef.id) {
                     webProgressBar.progress = if (loadingNow) newProgress.coerceAtLeast(15) else newProgress
                     webProgressBar.visibility = if (loadingNow) View.VISIBLE else View.GONE
+                    if (view != null && newProgress in 30..90 && !tabRef.isHomeVisible) {
+                        injectMediaHookJs(view, runInitialSweep = false, desktopMode = tabRef.isDesktopMode)
+                    }
                     if (newProgress >= 85 && swipeRefresh.isRefreshing) {
                         mainHandler.removeCallbacks(stopRefreshSpinnerRunnable)
                         swipeRefresh.isRefreshing = false
@@ -909,6 +1121,27 @@ class BrowserViewController(
                 }
             }
 
+            override fun onShowCustomView(view: View?, callback: CustomViewCallback?) {
+                if (view == null) {
+                    callback?.onCustomViewHidden()
+                    return
+                }
+                if (tabRef.customFullscreenView != null) {
+                    exitTabCustomFullscreen(tabRef)
+                }
+                tabRef.customFullscreenView = view
+                tabRef.customFullscreenCallback = callback
+                if (currentTab()?.id == tabRef.id && ::fullscreenCustomContainer.isInitialized) {
+                    fullscreenCustomContainer.removeAllViews()
+                    fullscreenCustomContainer.addView(view, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+                    fullscreenCustomContainer.visibility = View.VISIBLE
+                }
+            }
+
+            override fun onHideCustomView() {
+                exitTabCustomFullscreen(tabRef)
+            }
+
             override fun onCreateWindow(
                 view: WebView?,
                 isDialog: Boolean,
@@ -923,7 +1156,11 @@ class BrowserViewController(
                     val target = hit.extra.orEmpty()
                     if (target.startsWith("http://") || target.startsWith("https://")) {
                         if (!AdBlocker.shouldBlockNavigation(tabRef.currentUrl, target)) {
-                            loadUrlInTab(tabRef, target)
+                            loadUrlInTab(
+                                tabRef,
+                                target,
+                                inheritDesktop = !tabRef.isHomeVisible && tabRef.isDesktopMode
+                            )
                         }
                         return false
                     }
@@ -948,7 +1185,11 @@ class BrowserViewController(
                     if ((target.startsWith("http://") || target.startsWith("https://")) &&
                         !AdBlocker.shouldBlockNavigation(tabRef.currentUrl, target)
                     ) {
-                        loadUrlInTab(tabRef, target)
+                        loadUrlInTab(
+                            tabRef,
+                            target,
+                            inheritDesktop = !tabRef.isHomeVisible && tabRef.isDesktopMode
+                        )
                     }
                 }
                 tempWv.webViewClient = object : WebViewClient() {
@@ -991,11 +1232,100 @@ class BrowserViewController(
         }
     }
 
-    private fun injectMediaHookJs(view: WebView, runInitialSweep: Boolean = true) {
+    private fun applyTabDesktopMode(tab: TabSession, enabled: Boolean) {
+        tab.isDesktopMode = enabled
+        val ua = if (enabled) DesktopSitePolicy.DESKTOP_UA else HttpClients.DEFAULT_UA
+        tab.sniffer.customUserAgent = ua
+        tab.webView.settings.apply {
+            if (userAgentString != ua) {
+                userAgentString = ua
+            }
+            useWideViewPort = true
+            loadWithOverviewMode = true
+            textZoom = 100
+        }
+        if (currentTab()?.id == tab.id) {
+            updateUrlActionIcons(urlInput.hasFocus())
+        }
+    }
+
+    private fun toggleActiveTabDesktopMode(enabled: Boolean) {
+        val tab = currentTab() ?: return
+        if (tab.isHomeVisible) return
+        val curUrl = tab.currentUrl.ifBlank { tab.webView.url.orEmpty() }
+        val curDomain = DesktopSitePolicy.domainKeyOf(curUrl)
+        if (curDomain != null) {
+            DownloadRepository.setDesktopDomainEnabled(curDomain, enabled)
+        }
+        val entryDomain = DesktopSitePolicy.domainKeyOf(tab.lastRequestedEntryUrl)
+        if (entryDomain != null && entryDomain != curDomain) {
+            DownloadRepository.setDesktopDomainEnabled(entryDomain, enabled)
+        }
+
+        applyTabDesktopMode(tab, enabled)
+
+        if (!enabled) {
+            Toast.makeText(
+                context,
+                tr("已切回手机版网页", "Switched to mobile site"),
+                Toast.LENGTH_SHORT
+            ).show()
+            if (curUrl.startsWith("http://") || curUrl.startsWith("https://")) {
+                loadUrlInTab(tab, curUrl, resetRetry = true, inheritDesktop = false)
+            } else {
+                tab.webView.reload()
+            }
+            return
+        }
+
+        Toast.makeText(
+            context,
+            tr("已切换为电脑版网站（双指可自由缩放）", "Desktop site enabled (pinch to zoom)"),
+            Toast.LENGTH_SHORT
+        ).show()
+
+        // Inspect short page text in case we are sitting on a mobile-block notice like
+        // "请到电脑端打开网页学习 https://agzx.ejkedu.com/agryjxjy/" or /h5-tip
+        tab.webView.evaluateJavascript(
+            "(function(){try{return (document.body&&document.body.innerText||'').slice(0,800);}catch(e){return '';}})();"
+        ) { rawJsStr ->
+            val unquoted = decodeEvaluateJsString(rawJsStr)
+            val resolvedTarget = DesktopSitePolicy.resolveDesktopReloadUrl(
+                currentUrl = curUrl,
+                lastRequestedEntryUrl = tab.lastRequestedEntryUrl,
+                domNoticeText = unquoted
+            )
+            DesktopSitePolicy.domainKeyOf(resolvedTarget)?.let { targetDom ->
+                DownloadRepository.setDesktopDomainEnabled(targetDom, true)
+            }
+            if (resolvedTarget.startsWith("http://") || resolvedTarget.startsWith("https://")) {
+                loadUrlInTab(tab, resolvedTarget, resetRetry = true, inheritDesktop = true)
+            } else {
+                tab.webView.reload()
+            }
+        }
+    }
+
+    private fun decodeEvaluateJsString(raw: String?): String {
+        if (raw.isNullOrBlank() || raw == "null") return ""
+        val s = raw.trim()
+        if (s.length >= 2 && s.first() == '"' && s.last() == '"') {
+            return runCatching { org.json.JSONArray("[$s]").optString(0, "") }.getOrDefault("")
+        }
+        return s
+    }
+
+    private fun injectMediaHookJs(
+        view: WebView,
+        runInitialSweep: Boolean = true,
+        desktopMode: Boolean = false
+    ) {
         val adEnabled = if (AdBlocker.enabled) "true" else "false"
         val doSweep = if (runInitialSweep) "true" else "false"
+        val desktopEnvSnippet = if (desktopMode) DesktopSitePolicy.buildDesktopEnvironmentJs() else ""
         val js = """
             (function() {
+                $desktopEnvSnippet
                 var AD_RE = /${AdBlocker.jsAdRegexPattern}/i;
                 var NAV_AD_RE = /\/out\/|aff_id=|popunder=|utm_medium=cams|utm_campaign=cams/i;
 
@@ -1071,10 +1401,25 @@ class BrowserViewController(
                     return false;
                 }
 
+                function isMainVideoSize(v) {
+                    if (!v) return false;
+                    var w = v.offsetWidth || 0;
+                    var h = v.offsetHeight || 0;
+                    if (w <= 0) return true;
+                    var vw = window.innerWidth || 0;
+                    if (vw >= 900) {
+                        if (w >= vw * 0.42 && (h <= 0 || h >= 240)) return true;
+                    } else if (vw > 0) {
+                        if (w >= vw * 0.54) return true;
+                    }
+                    if (w >= 200 && h >= 360 && h > w * 1.15) return true;
+                    return false;
+                }
+
                 function isProtectedMoviePlayer(el) {
                     if (!el || !el.querySelector) return false;
-                    if (el.id === 'player' || (el.classList && el.classList.contains('plyr'))) return true;
-                    if (el.querySelector('.plyr, #player, video#player, .video-js, .jwplayer, .dplayer, .artplayer-app')) return true;
+                    if (el.id === 'player' || (el.classList && (el.classList.contains('plyr') || el.classList.contains('xgplayer')))) return true;
+                    if (el.querySelector('.plyr, #player, video#player, .video-js, .jwplayer, .dplayer, .artplayer-app, .xgplayer')) return true;
                     var pfs = el.querySelectorAll('iframe[allowfullscreen]');
                     for (var i = 0; i < pfs.length; i++) {
                         var psrc = pfs[i].getAttribute('src') || pfs[i].getAttribute('data-src') || '';
@@ -1086,7 +1431,7 @@ class BrowserViewController(
                         var vsrc = v.currentSrc || v.getAttribute('src') || '';
                         if (AD_RE.test(vsrc)) continue;
                         if (v.closest && v.closest('a[href]')) continue;
-                        if (v.offsetWidth >= window.innerWidth * 0.72) return true;
+                        if ((v.offsetWidth || 0) > 0 && isMainVideoSize(v)) return true;
                     }
                     return false;
                 }
@@ -1228,6 +1573,7 @@ class BrowserViewController(
 
                 function extractMetaAndReport() {
                     try {
+                        if (window !== window.top) return;
                         var og = document.querySelector('meta[property="og:image"], meta[name="twitter:image"]');
                         var posterEl = document.querySelector('video[poster]');
                         var thumb = (posterEl && posterEl.getAttribute('poster')) || (og && og.getAttribute('content')) || '';
@@ -1253,27 +1599,269 @@ class BrowserViewController(
 
                 if (!window.__fvHooked) {
                     window.__fvHooked = true;
+                    var seenSubKeys = {};
+                    var pageMediaPageKey = location.href.split('#')[0];
+                    var capturedMediaUrls = [];
+                    var capturedRetryCount = {};
+                    var reportedEncryptedPageKey = '';
+                    var HINTED_VIDEO_QUERY_RE = /(?:^|[?&])(?:mime_type|mime|content_type|content-type|response-content-type)=(?:video[_\/]|video%2f)(?:mp4|webm|x-matroska|quicktime|x-m4v|x-flv)(?:&|$)/i;
+                    var ENCRYPTED_URL_RE = /(?:^|[?&])(?:er=1|encrypt=1)(?:&|$)|(?:^|[?&])(?:spade_a|play_?auth(?:_?token)?|drm_?type|private_drm)=|\/media-(?:video|audio)-[a-z0-9_-]+\/|\/api\/video\/protected\/play-info(?:\?|$)/i;
+                    function notifyEncryptedMedia() {
+                        var curKey = location.href.split('#')[0].split('?')[0];
+                        if (!curKey || reportedEncryptedPageKey === curKey) return;
+                        reportedEncryptedPageKey = curKey;
+                        try { FastVideoBridge.onEncryptedMediaDetected(location.href); } catch(e) {}
+                    }
+                    try {
+                        if (navigator.requestMediaKeySystemAccess) {
+                            var origRmksa = navigator.requestMediaKeySystemAccess.bind(navigator);
+                            navigator.requestMediaKeySystemAccess = function() {
+                                notifyEncryptedMedia();
+                                return origRmksa.apply(navigator, arguments);
+                            };
+                        }
+                    } catch(e) {}
+                    function rememberMediaUrl(abs) {
+                        if (/\.(vtt|webvtt|srt|ass|ssa)(\?|$)/i.test(abs)) return;
+                        var curKey = location.href.split('#')[0];
+                        if (curKey !== pageMediaPageKey) {
+                            pageMediaPageKey = curKey;
+                            capturedMediaUrls = [];
+                            capturedRetryCount = {};
+                            seenSubKeys = {};
+                        }
+                        if (capturedMediaUrls.indexOf(abs) === -1 && capturedMediaUrls.length < 12) {
+                            capturedMediaUrls.push(abs);
+                            capturedRetryCount[abs] = 0;
+                        }
+                    }
                     function report(u) {
                         if (!u || typeof u !== 'string' || AD_RE.test(u) || /\/preview\.mp4(\?|$)/i.test(u)) return;
-                        if (u.indexOf('getHttpVideoInfo.do') !== -1 || u.indexOf('.m3u8') !== -1 || /\.(mp4|webm|mkv|mov|m4v|flv)(\?|$)/i.test(u)) {
+                        if (ENCRYPTED_URL_RE.test(u)) {
+                            notifyEncryptedMedia();
+                            return;
+                        }
+                        if (u.indexOf('getHttpVideoInfo.do') !== -1 || u.indexOf('.m3u8') !== -1 ||
+                            /\.(mp4|webm|mkv|mov|m4v|flv|vtt|webvtt|srt|ass|ssa)(\?|$)/i.test(u) ||
+                            HINTED_VIDEO_QUERY_RE.test(u)) {
                             try {
                                 var abs = new URL(u, location.href).href;
-                                if (!AD_RE.test(abs)) {
+                                if (!AD_RE.test(abs) && !ENCRYPTED_URL_RE.test(abs)) {
+                                    rememberMediaUrl(abs);
                                     FastVideoBridge.onMediaDetected(abs, location.href, document.title || '');
                                 }
                             } catch(e) {}
                         }
                     }
+                    function reportManifestBody(rawUrl, bodyTxt) {
+                        try {
+                            if (!rawUrl || !bodyTxt || typeof bodyTxt !== 'string') return;
+                            if (bodyTxt.length > 1500000 || bodyTxt.indexOf('#EXTM3U') === -1) return;
+                            var abs = new URL(rawUrl, location.href).href;
+                            if (AD_RE.test(abs)) return;
+                            FastVideoBridge.onHlsManifestFetched(abs, bodyTxt, location.href, document.title || '');
+                        } catch(e) {}
+                    }
+                    var fetchedPerfM3u8 = {};
+                    function scanPerformanceResources() {
+                        try {
+                            if (!window.performance || !performance.getEntriesByType) return;
+                            var entries = performance.getEntriesByType('resource') || [];
+                            for (var pIdx = 0; pIdx < entries.length; pIdx++) {
+                                var eUrl = entries[pIdx] && entries[pIdx].name;
+                                if (!eUrl || typeof eUrl !== 'string' || AD_RE.test(eUrl)) continue;
+                                if (eUrl.indexOf('.m3u8') !== -1) {
+                                    report(eUrl);
+                                    if (!fetchedPerfM3u8[eUrl]) {
+                                        fetchedPerfM3u8[eUrl] = true;
+                                        (function(mUrl) {
+                                            fetch(mUrl, { credentials: 'same-origin' }).then(function(r) {
+                                                return (r && r.ok) ? r.text() : '';
+                                            }).then(function(txt) {
+                                                if (txt && txt.indexOf('#EXTM3U') !== -1) {
+                                                    reportManifestBody(mUrl, txt);
+                                                }
+                                            }).catch(function() {});
+                                        })(eUrl);
+                                    }
+                                } else if (ENCRYPTED_URL_RE.test(eUrl)) {
+                                    notifyEncryptedMedia();
+                                } else if (/\.(mp4|webm|mkv|mov|m4v|flv)(\?|$)/i.test(eUrl) || HINTED_VIDEO_QUERY_RE.test(eUrl)) {
+                                    report(eUrl);
+                                }
+                            }
+                        } catch(e) {}
+                    }
+                    function scanInlineScriptMedia() {
+                        try {
+                            var scripts = document.scripts || [];
+                            var m3u8Re = /https?:\/\/[^\s"'<>\\]+\.m3u8(?:\?[^\s"'<>\\]*)?/gi;
+                            for (var s = 0; s < scripts.length; s++) {
+                                var txt = scripts[s].textContent;
+                                if (!txt || txt.indexOf('.m3u8') === -1) continue;
+                                var matches = txt.match(m3u8Re);
+                                if (matches) {
+                                    for (var m = 0; m < matches.length && m < 6; m++) {
+                                        report(matches[m]);
+                                    }
+                                }
+                            }
+                        } catch(e) {}
+                    }
+                    function reportDomTrack(src, label, lang, isDef, inlineTxt, kind) {
+                        var k = (src || '') + '|' + (label || '') + '|' + (lang || '') + '|' + (inlineTxt ? inlineTxt.length : 0);
+                        if (seenSubKeys[k]) return;
+                        seenSubKeys[k] = true;
+                        try {
+                            FastVideoBridge.onSubtitleDetected(
+                                src || '',
+                                label || '',
+                                lang || '',
+                                !!isDef,
+                                inlineTxt || '',
+                                kind || '',
+                                location.href
+                            );
+                        } catch(e) {}
+                    }
+                    function serializeTextTrackCues(tt) {
+                        try {
+                            var cues = tt && tt.cues;
+                            if (!cues || cues.length === 0) return '';
+                            var lines = ['WEBVTT', ''];
+                            function fmtVttTime(sec) {
+                                var msTotal = Math.max(0, Math.round(sec * 1000));
+                                var h = Math.floor(msTotal / 3600000);
+                                var m = Math.floor((msTotal % 3600000) / 60000);
+                                var s = Math.floor((msTotal % 60000) / 1000);
+                                var ms = msTotal % 1000;
+                                return (h < 10 ? '0' + h : '' + h) + ':' +
+                                    (m < 10 ? '0' + m : '' + m) + ':' +
+                                    (s < 10 ? '0' + s : '' + s) + '.' +
+                                    (ms < 10 ? '00' + ms : (ms < 100 ? '0' + ms : '' + ms));
+                            }
+                            var valid = 0;
+                            for (var c = 0; c < cues.length; c++) {
+                                var cue = cues[c];
+                                var txt = (cue && cue.text ? String(cue.text) : '').trim();
+                                if (!txt || cue.endTime <= cue.startTime) continue;
+                                lines.push(fmtVttTime(cue.startTime) + ' --> ' + fmtVttTime(cue.endTime));
+                                lines.push(txt);
+                                lines.push('');
+                                valid++;
+                            }
+                            return valid > 0 ? lines.join('\n') : '';
+                        } catch(e) {
+                            return '';
+                        }
+                    }
+                    function scanSubtitleTracks() {
+                        try {
+                            var tracks = document.querySelectorAll('video track, track');
+                            for (var i = 0; i < tracks.length; i++) {
+                                var trEl = tracks[i];
+                                var owner = trEl.parentElement;
+                                if (owner && owner.tagName === 'VIDEO' && isAdOrThumbVideo(owner)) continue;
+                                var kind = (trEl.getAttribute('kind') || '').toLowerCase();
+                                if (kind === 'metadata' || kind === 'chapters') continue;
+                                var label = (trEl.getAttribute('label') || '').trim();
+                                var lang = (trEl.getAttribute('srclang') || '').trim();
+                                var isDef = trEl.hasAttribute('default');
+                                var rawSrc = (trEl.getAttribute('src') || trEl.src || '').trim();
+                                if (!rawSrc) continue;
+                                var absSrc = '';
+                                try { absSrc = new URL(rawSrc, location.href).href; } catch(e) { absSrc = rawSrc; }
+                                if (absSrc.indexOf('blob:') === 0 || absSrc.indexOf('data:') === 0) {
+                                    (function(bUrl, bLabel, bLang, bDef, bKind) {
+                                        if (seenSubKeys['pending|' + bUrl]) return;
+                                        seenSubKeys['pending|' + bUrl] = true;
+                                        fetch(bUrl).then(function(r) { return r.text(); }).then(function(txt) {
+                                            if (txt && txt.length > 10) {
+                                                reportDomTrack(bUrl, bLabel, bLang, bDef, txt, bKind);
+                                            }
+                                        }).catch(function() {});
+                                    })(absSrc, label, lang, isDef, kind);
+                                } else if (absSrc.indexOf('http://') === 0 || absSrc.indexOf('https://') === 0) {
+                                    reportDomTrack(absSrc, label, lang, isDef, '', kind);
+                                    if (!/\.m3u8(\?|$)/i.test(absSrc) && !seenSubKeys['prefetch|' + absSrc]) {
+                                        seenSubKeys['prefetch|' + absSrc] = true;
+                                        (function(hUrl, hLabel, hLang, hDef, hKind) {
+                                            // Use 'same-origin' so same-origin Cloudflare pages include cookies while
+                                            // cross-origin CDNs with Access-Control-Allow-Origin: * succeed without CORS rejection!
+                                            fetch(hUrl, { credentials: 'same-origin' }).then(function(r) {
+                                                return (r && r.ok) ? r.text() : '';
+                                            }).then(function(txt) {
+                                                if (txt && txt.length > 10 && txt.length < 2000000 &&
+                                                    (txt.indexOf('-->') !== -1 || txt.indexOf('Dialogue:') !== -1)) {
+                                                    reportDomTrack(hUrl, hLabel, hLang, hDef, txt, hKind);
+                                                }
+                                            }).catch(function() {});
+                                        })(absSrc, label, lang, isDef, kind);
+                                    }
+                                }
+                            }
+                            var vids = document.querySelectorAll('video');
+                            for (var vIdx = 0; vIdx < vids.length; vIdx++) {
+                                var vid = vids[vIdx];
+                                if (isAdOrThumbVideo(vid) || !vid.textTracks) continue;
+                                var domTracks = vid.querySelectorAll('track[src]');
+                                if (domTracks && domTracks.length > 0) continue;
+                                for (var tIdx = 0; tIdx < vid.textTracks.length; tIdx++) {
+                                    var tt = vid.textTracks[tIdx];
+                                    if (!tt || tt.kind === 'metadata' || tt.kind === 'chapters') continue;
+                                    var inlineVtt = serializeTextTrackCues(tt);
+                                    if (inlineVtt) {
+                                        reportDomTrack('inline://texttrack/' + tIdx, tt.label || '', tt.language || '', tt.mode === 'showing', inlineVtt, tt.kind || '');
+                                    }
+                                }
+                            }
+                        } catch(e) {}
+                    }
                     var origOpen = XMLHttpRequest.prototype.open;
                     XMLHttpRequest.prototype.open = function(m, u) {
-                        report(u);
+                        var targetU = (typeof u === 'string') ? u : (u && u.toString ? u.toString() : '');
+                        report(targetU);
+                        if (targetU && (targetU.indexOf('.m3u8') !== -1 || targetU.indexOf('m3u8') !== -1)) {
+                            try {
+                                var selfXhr = this;
+                                this.addEventListener('load', function() {
+                                    try {
+                                        var rt = selfXhr.responseType;
+                                        if ((!rt || rt === 'text') && selfXhr.status >= 200 && selfXhr.status < 300) {
+                                            var txt = selfXhr.responseText;
+                                            if (txt && txt.indexOf('#EXTM3U') !== -1) {
+                                                reportManifestBody(selfXhr.responseURL || targetU, txt);
+                                            }
+                                        }
+                                    } catch(e) {}
+                                });
+                            } catch(e) {}
+                        }
                         return origOpen.apply(this, arguments);
                     };
                     if (window.fetch) {
                         var origFetch = window.fetch;
                         window.fetch = function(input) {
-                            try { report(typeof input === 'string' ? input : (input && input.url)); } catch(e) {}
-                            return origFetch.apply(this, arguments);
+                            var reqU = '';
+                            try {
+                                reqU = typeof input === 'string' ? input : (input && input.url ? input.url : '');
+                                report(reqU);
+                            } catch(e) {}
+                            var p = origFetch.apply(this, arguments);
+                            if (reqU && (reqU.indexOf('.m3u8') !== -1 || reqU.indexOf('m3u8') !== -1) && p && p.then) {
+                                p.then(function(resp) {
+                                    try {
+                                        if (resp && resp.ok && resp.clone) {
+                                            resp.clone().text().then(function(txt) {
+                                                if (txt && txt.indexOf('#EXTM3U') !== -1) {
+                                                    reportManifestBody(resp.url || reqU, txt);
+                                                }
+                                            }).catch(function() {});
+                                        }
+                                    } catch(e) {}
+                                }).catch(function() {});
+                            }
+                            return p;
                         };
                     }
                     // Hook SPA history navigation (e.g. playlist auto-next!)
@@ -1298,8 +1886,7 @@ class BrowserViewController(
                     function isAdOrThumbVideo(v) {
                         if (!v) return true;
                         if (v.closest && v.closest('a[href]')) return true;
-                        var w = v.offsetWidth || 0;
-                        if (w > 0 && w < window.innerWidth * 0.54) return true;
+                        if (!isMainVideoSize(v)) return true;
                         var p = v.parentElement;
                         for (var d = 0; d < 4 && p; d++) {
                             var t = (p.textContent || '').trim();
@@ -1334,6 +1921,7 @@ class BrowserViewController(
                         if (e.target && e.target.currentSrc) {
                             if (isAdOrThumbVideo(e.target)) return;
                             report(e.target.currentSrc);
+                            scanSubtitleTracks();
                         }
                     }, true);
                     var sweepTimer = null;
@@ -1354,21 +1942,41 @@ class BrowserViewController(
                     document.addEventListener('DOMContentLoaded', function() {
                         injectCssInto(document);
                         extractMetaAndReport();
+                        scanPerformanceResources();
+                        scanInlineScriptMedia();
+                        scanSubtitleTracks();
                         setTimeout(sweepAds, 80);
                     });
                     setInterval(function() {
                         extractMetaAndReport();
+                        scanPerformanceResources();
+                        scanInlineScriptMedia();
+                        scanSubtitleTracks();
+                        for (var cIdx = 0; cIdx < capturedMediaUrls.length; cIdx++) {
+                            var cUrl = capturedMediaUrls[cIdx];
+                            var rc = capturedRetryCount[cUrl] || 0;
+                            if (rc < 3) {
+                                capturedRetryCount[cUrl] = rc + 1;
+                                try {
+                                    FastVideoBridge.onMediaDetected(cUrl, location.href, document.title || '');
+                                } catch(e) {}
+                            }
+                        }
                         var vids = document.querySelectorAll('video, source');
                         for (var i = 0; i < vids.length; i++) {
                             var v = vids[i];
                             var ownerVid = v.tagName === 'SOURCE' ? v.parentElement : v;
                             if (isAdOrThumbVideo(ownerVid)) continue;
+                            if (ownerVid && ownerVid.mediaKeys) notifyEncryptedMedia();
                             report(v.currentSrc || v.src);
                         }
                     }, 2000);
                 }
                 if ($doSweep) {
                     extractMetaAndReport();
+                    scanPerformanceResources();
+                    scanInlineScriptMedia();
+                    scanSubtitleTracks();
                     sweepAds();
                 }
             })();
@@ -1476,9 +2084,22 @@ class BrowserViewController(
         loadUrlInTab(tab, url)
     }
 
-    private fun loadUrlInTab(tab: TabSession, url: String, resetRetry: Boolean = true) {
+    private fun loadUrlInTab(
+        tab: TabSession,
+        url: String,
+        resetRetry: Boolean = true,
+        inheritDesktop: Boolean = false
+    ) {
         dismissUrlInputAndKeyboard()
-        tab.connectWatchdog?.let { mainHandler.removeCallbacks(it) }
+        exitTabCustomFullscreen(tab)
+        cancelTabTimers(tab)
+        val shouldDesktop = DesktopSitePolicy.shouldUseDesktopMode(
+            targetUrl = url,
+            savedDesktopDomains = DownloadRepository.getDesktopSiteDomains(),
+            inheritFromActiveDesktopTab = inheritDesktop
+        )
+        applyTabDesktopMode(tab, shouldDesktop)
+        tab.lastRequestedEntryUrl = url
         tab.isHomeVisible = false
         tab.isLoading = true
         tab.currentUrl = url
@@ -1550,6 +2171,7 @@ class BrowserViewController(
         val metaParts = buildList {
             if (durOrSize.isNotBlank()) add(durOrSize)
             if (bestRes.isNotBlank()) add(bestRes)
+            if (top.subtitles.isNotEmpty()) add(tr("含字幕", "CC"))
         }.joinToString(" · ")
         val varSuffix = if (top.variants.size > 1) {
             tr(" (${top.variants.size}清晰度)", " (${top.variants.size} qualities)")
@@ -1587,11 +2209,13 @@ class BrowserViewController(
             groupsProvider = { tab.sniffer.getGroups() },
             onBeforePlay = { pauseAllWebMedia() },
             onDownloadEnqueued = onDownloadEnqueued,
+            onRenameGroup = { groupId, newTitle -> tab.sniffer.renameGroup(groupId, newTitle) },
             onDismissed = {
                 if (activeSniffSheet === it) {
                     activeSniffSheet = null
                 }
-            }
+            },
+            isEncryptedPageProvider = { tab.sniffer.isEncryptedStreamDetected() }
         )
         activeSniffSheet = sheet
         sheet.show()
@@ -1617,7 +2241,10 @@ class BrowserViewController(
             onSelectTab = { which ->
                 if (which in tabs.indices) {
                     if (which != activeTabIndex) {
-                        currentTab()?.let { pauseWebViewMedia(it.webView) }
+                        currentTab()?.let {
+                            exitTabCustomFullscreen(it)
+                            pauseWebViewMedia(it.webView)
+                        }
                     }
                     activeTabIndex = which
                     syncActiveTabUi()
@@ -1628,23 +2255,33 @@ class BrowserViewController(
                 if (tabs.size == 1) {
                     // Reset single tab cleanly back to Start Page
                     val only = tabs[0]
-                    only.connectWatchdog?.let { mainHandler.removeCallbacks(it) }
+                    exitTabCustomFullscreen(only)
+                    cancelTabTimers(only)
                     only.pendingLoadUrl = ""
+                    only.lastRequestedEntryUrl = ""
+                    only.lastSniffPageKey = ""
+                    only.isSniffBarDismissed = false
+                    only.notifiedEncryptedDomains.clear()
                     only.webView.stopLoading()
                     pauseWebViewMedia(only.webView)
                     only.isLoading = false
                     only.isHomeVisible = true
                     only.currentUrl = ""
                     only.currentTitle = tr("起始页", "Start Page")
-                    only.sniffer.onPageReset("")
+                    applyTabDesktopMode(only, false)
+                    only.sniffer.resetAll()
+                    only.webView.loadUrl("about:blank")
+                    only.webView.clearHistory()
                     webProgressBar.visibility = View.GONE
                     syncActiveTabUi()
                     false
                 } else {
                     val removed = tabs.removeAt(which)
-                    removed.connectWatchdog?.let { mainHandler.removeCallbacks(it) }
+                    exitTabCustomFullscreen(removed)
+                    cancelTabTimers(removed)
                     pauseWebViewMedia(removed.webView)
                     removed.sniffer.close()
+                    (removed.webView.parent as? ViewGroup)?.removeView(removed.webView)
                     removed.webView.destroy()
                     if (which < activeTabIndex) {
                         activeTabIndex--
@@ -1661,9 +2298,11 @@ class BrowserViewController(
                 while (iter.hasNext()) {
                     val t = iter.next()
                     if (t.id != keep.id) {
-                        t.connectWatchdog?.let { mainHandler.removeCallbacks(it) }
+                        exitTabCustomFullscreen(t)
+                        cancelTabTimers(t)
                         pauseWebViewMedia(t.webView)
                         t.sniffer.close()
+                        (t.webView.parent as? ViewGroup)?.removeView(t.webView)
                         t.webView.destroy()
                         iter.remove()
                     }
@@ -1679,7 +2318,7 @@ class BrowserViewController(
     }
 
     private fun pageDismissKey(url: String): String =
-        url.substringBefore('#').substringBefore('?').trimEnd('/')
+        HlsSniffer.pageIdentityKey(url)
 
     private fun normalizeBookmarkMatchKey(rawUrl: String): String {
         val trimmed = rawUrl.trim().substringBefore('#')
@@ -1802,21 +2441,29 @@ class BrowserViewController(
         dismissUrlInputAndKeyboard()
         val tab = currentTab()
         val groups = if (tab != null && !tab.isHomeVisible) tab.sniffer.getGroups() else emptyList()
-        val sniffSubtitle = if (groups.isNotEmpty()) {
-            val (metaParts, varSuffix) = formatTopSniffMeta(groups.first())
-            if (metaParts.isNotBlank()) {
-                tr("已嗅探：$metaParts$varSuffix", "Detected: $metaParts$varSuffix")
-            } else {
-                tr("点击选择清晰度播放或下载", "Tap to play or download")
+        val isEncryptedOnly = groups.isEmpty() && tab != null && !tab.isHomeVisible && tab.sniffer.isEncryptedStreamDetected()
+        val sniffSubtitle = when {
+            groups.isNotEmpty() -> {
+                val (metaParts, varSuffix) = formatTopSniffMeta(groups.first())
+                if (metaParts.isNotBlank()) {
+                    tr("已嗅探：$metaParts$varSuffix", "Detected: $metaParts$varSuffix")
+                } else {
+                    tr("点击选择清晰度播放或下载", "Tap to play or download")
+                }
             }
-        } else {
-            tr("当前网页暂未嗅探到视频", "No video detected on this page")
+            isEncryptedOnly -> tr("当前视频受站点加密保护，暂不支持下载", "Encrypted stream · Download unsupported")
+            else -> tr("当前网页暂未嗅探到视频", "No video detected on this page")
         }
+        val isWebActive = tab != null && !tab.isHomeVisible
+        val isDesktopActive = isWebActive && tab!!.isDesktopMode
         BrowserSheets.showBrowserMenuSheet(
             context = context,
             anchorView = menuWrap,
             sniffCount = groups.size,
             sniffSubtitle = sniffSubtitle,
+            isWebPageActive = isWebActive,
+            isDesktopSite = isDesktopActive,
+            onDesktopSiteToggled = { enabled -> toggleActiveTabDesktopMode(enabled) },
             onOpenSniffSheet = { openSniffSheet() },
             onOpenUrl = { url -> loadUrlInActiveTab(url) },
             onBookmarksChanged = { refreshBookmarksGrid() },
@@ -1873,6 +2520,12 @@ class BrowserViewController(
     }
 
     fun handleBackPressed(): Boolean {
+        currentTab()?.let { tab ->
+            if (tab.customFullscreenView != null) {
+                exitTabCustomFullscreen(tab)
+                return true
+            }
+        }
         if (urlInput.hasFocus()) {
             dismissUrlInputAndKeyboard()
             currentTab()?.let { if (!it.isHomeVisible) urlInput.setText(it.currentUrl) }
@@ -1891,6 +2544,27 @@ class BrowserViewController(
             }
         }
         return false
+    }
+
+    fun destroy() {
+        activeSniffSheet?.dismissQuietly()
+        activeSniffSheet = null
+        mainHandler.removeCallbacksAndMessages(null)
+        for (t in tabs) {
+            exitTabCustomFullscreen(t)
+            cancelTabTimers(t)
+            runCatching { t.sniffer.close() }
+            runCatching {
+                (t.webView.parent as? ViewGroup)?.removeView(t.webView)
+                t.webView.stopLoading()
+                t.webView.webChromeClient = null
+                t.webView.destroy()
+            }
+        }
+        tabs.clear()
+        if (::webContainer.isInitialized) {
+            webContainer.removeAllViews()
+        }
     }
 
     private fun currentTab(): TabSession? = tabs.getOrNull(activeTabIndex)
