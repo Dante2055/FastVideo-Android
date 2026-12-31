@@ -4,6 +4,7 @@ import android.Manifest
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.ColorFilter
@@ -47,8 +48,12 @@ import kotlinx.coroutines.launch
 
 class MainActivity : AppCompatActivity() {
 
+    private lateinit var windowRoot: FrameLayout
+    private lateinit var chromeRoot: LinearLayout
     private lateinit var contentFrame: FrameLayout
+    private lateinit var bottomDivider: View
     private lateinit var bottomNav: LinearLayout
+    private lateinit var webFullscreenHost: WebFullscreenHost
     private lateinit var browserController: BrowserViewController
     private lateinit var downloadsController: DownloadsViewController
     private lateinit var videosController: VideosViewController
@@ -63,8 +68,14 @@ class MainActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         requestNecessaryPermissionsIfNeeded()
 
+        webFullscreenHost = WebFullscreenHost(this) { fullscreen ->
+            if (::chromeRoot.isInitialized) {
+                applyChromeFullscreenVisibility(fullscreen)
+            }
+        }
         browserController = BrowserViewController(
             context = this,
+            fullscreenHost = webFullscreenHost,
             onLanguageChanged = { refreshLanguageTexts() },
             onDownloadEnqueued = {}
         )
@@ -80,6 +91,9 @@ class MainActivity : AppCompatActivity() {
 
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
+                if (browserController.exitFullscreenIfActive()) {
+                    return
+                }
                 if (currentTab == 0 && browserController.handleBackPressed()) {
                     return
                 }
@@ -157,10 +171,33 @@ class MainActivity : AppCompatActivity() {
 
     override fun onResume() {
         super.onResume()
+        if (::webFullscreenHost.isInitialized && webFullscreenHost.isActive) {
+            webFullscreenHost.reassertImmersiveBars()
+        }
         browserController.onHostResume(isBrowserSelected = (currentTab == 0))
         AppUpdater.resumePendingInstallIfAllowed(this)
         if (currentTab == 1) downloadsController.refreshStorageLabel()
         if (currentTab == 2) videosController.onHostResume()
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        if (::webFullscreenHost.isInitialized && webFullscreenHost.isActive) {
+            webFullscreenHost.reassertImmersiveBars()
+        } else if (::chromeRoot.isInitialized) {
+            chromeRoot.post {
+                if (!isFinishing && !isDestroyed) {
+                    ViewCompat.requestApplyInsets(chromeRoot)
+                }
+            }
+        }
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus && ::webFullscreenHost.isInitialized && webFullscreenHost.isActive) {
+            webFullscreenHost.reassertImmersiveBars()
+        }
     }
 
     override fun onDestroy() {
@@ -211,7 +248,10 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun buildMainLayout() {
-        val root = LinearLayout(this).apply {
+        windowRoot = FrameLayout(this).apply {
+            setBackgroundColor(Color.BLACK)
+        }
+        chromeRoot = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setBackgroundColor(Color.WHITE)
         }
@@ -221,11 +261,12 @@ class MainActivity : AppCompatActivity() {
         contentFrame.addView(downloadsController.rootView, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         contentFrame.addView(videosController.rootView, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
 
-        root.addView(contentFrame, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
+        chromeRoot.addView(contentFrame, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
 
-        root.addView(View(this).apply {
+        bottomDivider = View(this).apply {
             setBackgroundColor(Color.parseColor("#EAECEF"))
-        }, LinearLayout.LayoutParams(MATCH_PARENT, dp(1)))
+        }
+        chromeRoot.addView(bottomDivider, LinearLayout.LayoutParams(MATCH_PARENT, dp(1)))
 
         bottomNav = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -234,7 +275,13 @@ class MainActivity : AppCompatActivity() {
             setPadding(0, dp(8), 0, dp(14))
         }
 
-        ViewCompat.setOnApplyWindowInsetsListener(root) { v, insets ->
+        ViewCompat.setOnApplyWindowInsetsListener(chromeRoot) { v, insets ->
+            if (::webFullscreenHost.isInitialized && webFullscreenHost.isActive) {
+                v.setPadding(0, 0, 0, 0)
+                bottomDivider.visibility = View.GONE
+                bottomNav.visibility = View.GONE
+                return@setOnApplyWindowInsetsListener insets
+            }
             val imeVisible = insets.isVisible(WindowInsetsCompat.Type.ime())
             val topSys = insets.getInsetsIgnoringVisibility(
                 WindowInsetsCompat.Type.statusBars() or WindowInsetsCompat.Type.displayCutout()
@@ -247,7 +294,9 @@ class MainActivity : AppCompatActivity() {
             v.setPadding(navBars.left, topPad, navBars.right, 0)
 
             // Hide bottomNav while soft keyboard is open so it never gets crushed into [0,0][0,0]
-            bottomNav.visibility = if (imeVisible) View.GONE else View.VISIBLE
+            val navVis = if (imeVisible) View.GONE else View.VISIBLE
+            bottomDivider.visibility = navVis
+            bottomNav.visibility = navVis
             bottomNav.setPadding(0, dp(8), 0, maxOf(navBars.bottom + dp(4), dp(14)))
             insets
         }
@@ -301,11 +350,30 @@ class MainActivity : AppCompatActivity() {
             bottomNav.addView(wrap, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
         }
 
-        root.addView(bottomNav, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
-        setContentView(root)
-        WindowCompat.getInsetsController(window, root).apply {
+        chromeRoot.addView(bottomNav, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+        windowRoot.addView(chromeRoot, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+        windowRoot.addView(webFullscreenHost.containerView, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+        setContentView(windowRoot)
+        WindowCompat.getInsetsController(window, windowRoot).apply {
             isAppearanceLightStatusBars = true
             isAppearanceLightNavigationBars = true
+        }
+    }
+
+    private fun applyChromeFullscreenVisibility(fullscreen: Boolean) {
+        if (fullscreen) {
+            chromeRoot.setPadding(0, 0, 0, 0)
+            bottomDivider.visibility = View.GONE
+            bottomNav.visibility = View.GONE
+        } else {
+            bottomDivider.visibility = View.VISIBLE
+            bottomNav.visibility = View.VISIBLE
+            ViewCompat.requestApplyInsets(chromeRoot)
+            chromeRoot.post {
+                if (!isFinishing && !isDestroyed && !webFullscreenHost.isActive) {
+                    ViewCompat.requestApplyInsets(chromeRoot)
+                }
+            }
         }
     }
 
@@ -321,6 +389,7 @@ class MainActivity : AppCompatActivity() {
             }
         }
         if (prev == 0 && next != 0) {
+            browserController.exitFullscreenIfActive()
             browserController.pauseAllWebMedia(asyncPost = true)
         }
 

@@ -68,6 +68,7 @@ import com.jinbit.fastvideo.sniffer.MediaRequestPolicy
 
 class BrowserViewController(
     private val context: Context,
+    private val fullscreenHost: WebFullscreenHost,
     private val onLanguageChanged: () -> Unit = {},
     private val onDownloadEnqueued: () -> Unit
 ) {
@@ -278,7 +279,6 @@ class BrowserViewController(
     private lateinit var tvHomeAddBm: TextView
     private lateinit var floatingSniffBar: LinearLayout
     private lateinit var tvFloatingSniffText: TextView
-    private lateinit var fullscreenCustomContainer: FrameLayout
     private var activeSniffSheet: SniffBottomSheet? = null
     private val stopRefreshSpinnerRunnable = Runnable {
         if (::swipeRefresh.isInitialized && swipeRefresh.isRefreshing) {
@@ -599,13 +599,6 @@ class BrowserViewController(
 
         pageCol.addView(contentStack, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
         rootView.addView(pageCol, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
-
-        fullscreenCustomContainer = FrameLayout(context).apply {
-            setBackgroundColor(Color.BLACK)
-            visibility = View.GONE
-            isClickable = true
-        }
-        rootView.addView(fullscreenCustomContainer, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
     }
 
     private fun cancelTabTimers(tab: TabSession) {
@@ -620,13 +613,23 @@ class BrowserViewController(
         val cb = tab.customFullscreenCallback
         tab.customFullscreenView = null
         tab.customFullscreenCallback = null
-        if (customView != null && ::fullscreenCustomContainer.isInitialized) {
-            fullscreenCustomContainer.removeView(customView)
-            if (fullscreenCustomContainer.childCount == 0) {
-                fullscreenCustomContainer.visibility = View.GONE
-            }
+        if (customView != null) {
+            fullscreenHost.exit(customView)
         }
         runCatching { cb?.onCustomViewHidden() }
+    }
+
+    fun exitFullscreenIfActive(): Boolean {
+        val active = tabs.firstOrNull { it.customFullscreenView != null }
+        if (active != null) {
+            exitTabCustomFullscreen(active)
+            return true
+        }
+        if (fullscreenHost.isActive) {
+            fullscreenHost.exit(null)
+            return true
+        }
+        return false
     }
 
     private fun triggerReloadActiveTab(showSwipeSpinner: Boolean) {
@@ -1122,20 +1125,18 @@ class BrowserViewController(
             }
 
             override fun onShowCustomView(view: View?, callback: CustomViewCallback?) {
-                if (view == null) {
-                    callback?.onCustomViewHidden()
+                if (view == null || currentTab()?.id != tabRef.id || !isBrowserNavSelected) {
+                    runCatching { callback?.onCustomViewHidden() }
                     return
                 }
-                if (tabRef.customFullscreenView != null) {
-                    exitTabCustomFullscreen(tabRef)
-                }
+                val prevView = tabRef.customFullscreenView
+                val prevCb = tabRef.customFullscreenCallback
                 tabRef.customFullscreenView = view
                 tabRef.customFullscreenCallback = callback
-                if (currentTab()?.id == tabRef.id && ::fullscreenCustomContainer.isInitialized) {
-                    fullscreenCustomContainer.removeAllViews()
-                    fullscreenCustomContainer.addView(view, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
-                    fullscreenCustomContainer.visibility = View.VISIBLE
+                if (prevView != null && prevView !== view) {
+                    runCatching { prevCb?.onCustomViewHidden() }
                 }
+                fullscreenHost.enter(view, tabRef.webView)
             }
 
             override fun onHideCustomView() {
@@ -2044,11 +2045,13 @@ class BrowserViewController(
     }
 
     fun openExternalUrl(url: String) {
+        exitFullscreenIfActive()
         dismissUrlInputAndKeyboard()
         loadUrlInActiveTab(url)
     }
 
     fun openOrFocusOriginUrl(url: String) {
+        exitFullscreenIfActive()
         dismissUrlInputAndKeyboard()
         val existingIdx = tabs.indexOfFirst { !it.isHomeVisible && it.currentUrl == url }
         if (existingIdx >= 0) {
@@ -2520,11 +2523,8 @@ class BrowserViewController(
     }
 
     fun handleBackPressed(): Boolean {
-        currentTab()?.let { tab ->
-            if (tab.customFullscreenView != null) {
-                exitTabCustomFullscreen(tab)
-                return true
-            }
+        if (exitFullscreenIfActive()) {
+            return true
         }
         if (urlInput.hasFocus()) {
             dismissUrlInputAndKeyboard()
