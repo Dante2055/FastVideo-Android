@@ -155,6 +155,8 @@ class BrowserViewController(
                         if (nextKey != tabRef.lastSniffPageKey) {
                             tabRef.lastSniffPageKey = nextKey
                             tabRef.isSniffBarDismissed = false
+                            tabRef.lastVideoWidth = 0
+                            tabRef.lastVideoHeight = 0
                         }
                         tabRef.currentUrl = u
                         sniffer.onPageReset(u)
@@ -180,6 +182,17 @@ class BrowserViewController(
                 }
             }
         }
+
+        @JavascriptInterface
+        fun onVideoDimension(width: Int, height: Int, pageUrl: String?) {
+            if (width <= 0 || height <= 0) return
+            mainHandler.post {
+                val tabRef = runCatching { tabProvider() }.getOrNull() ?: return@post
+                if (tabs.none { it.id == tabRef.id } || tabRef.isHomeVisible) return@post
+                tabRef.lastVideoWidth = width
+                tabRef.lastVideoHeight = height
+            }
+        }
     }
 
     inner class TabSession(
@@ -197,6 +210,8 @@ class BrowserViewController(
         var errorRetryRunnable: Runnable? = null,
         var customFullscreenView: View? = null,
         var customFullscreenCallback: WebChromeClient.CustomViewCallback? = null,
+        var lastVideoWidth: Int = 0,
+        var lastVideoHeight: Int = 0,
         var isSniffBarDismissed: Boolean = false,
         var lastSniffPageKey: String = "",
         var isDesktopMode: Boolean = false,
@@ -1010,6 +1025,8 @@ class BrowserViewController(
                 if (nextKey != tabRef.lastSniffPageKey) {
                     tabRef.lastSniffPageKey = nextKey
                     tabRef.isSniffBarDismissed = false
+                    tabRef.lastVideoWidth = 0
+                    tabRef.lastVideoHeight = 0
                 }
                 tabRef.pageStartedForLoad = true
                 tabRef.currentUrl = u
@@ -1136,7 +1153,11 @@ class BrowserViewController(
                 if (prevView != null && prevView !== view) {
                     runCatching { prevCb?.onCustomViewHidden() }
                 }
-                fullscreenHost.enter(view, tabRef.webView)
+                val knownHint = WebFullscreenHost.classifyVideoDimensions(
+                    tabRef.lastVideoWidth,
+                    tabRef.lastVideoHeight
+                ).takeIf { it != "U" }
+                fullscreenHost.enter(view, tabRef.webView, knownHint)
             }
 
             override fun onHideCustomView() {
@@ -1918,13 +1939,51 @@ class BrowserViewController(
                         location.href = absHref;
                     }, false);
 
+                    var lastReportedDimKey = '';
+                    function reportVideoDim(v) {
+                        try {
+                            if (!v || v.tagName !== 'VIDEO') return;
+                            var vw = v.videoWidth | 0;
+                            var vh = v.videoHeight | 0;
+                            if (vw <= 0 || vh <= 0 || isAdOrThumbVideo(v)) return;
+                            var key = location.href.split('#')[0] + '|' + vw + 'x' + vh;
+                            if (key === lastReportedDimKey) return;
+                            lastReportedDimKey = key;
+                            FastVideoBridge.onVideoDimension(vw, vh, location.href);
+                        } catch(e) {}
+                    }
+                    function scanBestVideoDim() {
+                        try {
+                            var vids = document.querySelectorAll('video');
+                            var best = null, bestScore = 0;
+                            for (var i = 0; i < vids.length; i++) {
+                                var v = vids[i];
+                                if (v.videoWidth > 0 && v.videoHeight > 0 && !isAdOrThumbVideo(v)) {
+                                    var score = ((v.offsetWidth || 1) * (v.offsetHeight || 1)) * (!v.paused ? 10 : 1);
+                                    if (score > bestScore) { bestScore = score; best = v; }
+                                }
+                            }
+                            if (best) reportVideoDim(best);
+                        } catch(e) {}
+                    }
+
                     document.addEventListener('loadedmetadata', function(e) {
+                        if (e.target && e.target.tagName === 'VIDEO') {
+                            reportVideoDim(e.target);
+                        }
                         if (e.target && e.target.currentSrc) {
                             if (isAdOrThumbVideo(e.target)) return;
                             report(e.target.currentSrc);
                             scanSubtitleTracks();
                         }
                     }, true);
+                    document.addEventListener('playing', function(e) {
+                        if (e.target && e.target.tagName === 'VIDEO') {
+                            reportVideoDim(e.target);
+                        }
+                    }, true);
+                    document.addEventListener('fullscreenchange', scanBestVideoDim, true);
+                    document.addEventListener('webkitfullscreenchange', scanBestVideoDim, true);
                     var sweepTimer = null;
                     try {
                         var mo = new MutationObserver(function() {
@@ -1946,6 +2005,7 @@ class BrowserViewController(
                         scanPerformanceResources();
                         scanInlineScriptMedia();
                         scanSubtitleTracks();
+                        scanBestVideoDim();
                         setTimeout(sweepAds, 80);
                     });
                     setInterval(function() {
@@ -1953,6 +2013,7 @@ class BrowserViewController(
                         scanPerformanceResources();
                         scanInlineScriptMedia();
                         scanSubtitleTracks();
+                        scanBestVideoDim();
                         for (var cIdx = 0; cIdx < capturedMediaUrls.length; cIdx++) {
                             var cUrl = capturedMediaUrls[cIdx];
                             var rc = capturedRetryCount[cUrl] || 0;

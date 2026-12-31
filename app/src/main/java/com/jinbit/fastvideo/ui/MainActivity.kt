@@ -68,11 +68,7 @@ class MainActivity : AppCompatActivity() {
         super.onCreate(savedInstanceState)
         requestNecessaryPermissionsIfNeeded()
 
-        webFullscreenHost = WebFullscreenHost(this) { fullscreen ->
-            if (::chromeRoot.isInitialized) {
-                applyChromeFullscreenVisibility(fullscreen)
-            }
-        }
+        webFullscreenHost = WebFullscreenHost(this)
         browserController = BrowserViewController(
             context = this,
             fullscreenHost = webFullscreenHost,
@@ -248,8 +244,12 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun buildMainLayout() {
+        WindowCompat.setDecorFitsSystemWindows(window, false)
+        window.statusBarColor = Color.TRANSPARENT
+        window.navigationBarColor = Color.TRANSPARENT
+
         windowRoot = FrameLayout(this).apply {
-            setBackgroundColor(Color.BLACK)
+            setBackgroundColor(Color.WHITE)
         }
         chromeRoot = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -276,22 +276,13 @@ class MainActivity : AppCompatActivity() {
         }
 
         ViewCompat.setOnApplyWindowInsetsListener(chromeRoot) { v, insets ->
-            if (::webFullscreenHost.isInitialized && webFullscreenHost.isActive) {
-                v.setPadding(0, 0, 0, 0)
-                bottomDivider.visibility = View.GONE
-                bottomNav.visibility = View.GONE
-                return@setOnApplyWindowInsetsListener insets
-            }
             val imeVisible = insets.isVisible(WindowInsetsCompat.Type.ime())
             val topSys = insets.getInsetsIgnoringVisibility(
                 WindowInsetsCompat.Type.statusBars() or WindowInsetsCompat.Type.displayCutout()
             )
             val navBars = insets.getInsetsIgnoringVisibility(WindowInsetsCompat.Type.navigationBars())
-            val loc = IntArray(2)
-            v.getLocationInWindow(loc)
-            // Android 15/16+ enforces mandatory edge-to-edge (loc[1] == 0); pad top & side system bars cleanly!
-            val topPad = if (Build.VERSION.SDK_INT >= 35 || loc[1] == 0) topSys.top else 0
-            v.setPadding(navBars.left, topPad, navBars.right, 0)
+            val imeBottom = if (imeVisible) insets.getInsets(WindowInsetsCompat.Type.ime()).bottom else 0
+            v.setPadding(navBars.left, topSys.top, navBars.right, imeBottom)
 
             // Hide bottomNav while soft keyboard is open so it never gets crushed into [0,0][0,0]
             val navVis = if (imeVisible) View.GONE else View.VISIBLE
@@ -357,23 +348,6 @@ class MainActivity : AppCompatActivity() {
         WindowCompat.getInsetsController(window, windowRoot).apply {
             isAppearanceLightStatusBars = true
             isAppearanceLightNavigationBars = true
-        }
-    }
-
-    private fun applyChromeFullscreenVisibility(fullscreen: Boolean) {
-        if (fullscreen) {
-            chromeRoot.setPadding(0, 0, 0, 0)
-            bottomDivider.visibility = View.GONE
-            bottomNav.visibility = View.GONE
-        } else {
-            bottomDivider.visibility = View.VISIBLE
-            bottomNav.visibility = View.VISIBLE
-            ViewCompat.requestApplyInsets(chromeRoot)
-            chromeRoot.post {
-                if (!isFinishing && !isDestroyed && !webFullscreenHost.isActive) {
-                    ViewCompat.requestApplyInsets(chromeRoot)
-                }
-            }
         }
     }
 

@@ -2,41 +2,42 @@ package com.jinbit.fastvideo.ui
 
 import android.content.pm.ActivityInfo
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 class WebFullscreenHostTest {
 
     @Test
-    fun `resolveFullscreenOrientation maps JSON quoted portrait to portrait`() {
+    fun `resolveFullscreenOrientationOrNull maps JSON quoted portrait to portrait`() {
         assertEquals(
             ActivityInfo.SCREEN_ORIENTATION_PORTRAIT,
-            WebFullscreenHost.resolveFullscreenOrientation("\"P\"")
+            WebFullscreenHost.resolveFullscreenOrientationOrNull("\"P\"")
         )
         assertEquals(
             ActivityInfo.SCREEN_ORIENTATION_PORTRAIT,
-            WebFullscreenHost.resolveFullscreenOrientation("p")
+            WebFullscreenHost.resolveFullscreenOrientationOrNull("p")
         )
     }
 
     @Test
-    fun `resolveFullscreenOrientation maps landscape and cross-origin unknown to sensor landscape`() {
+    fun `resolveFullscreenOrientationOrNull maps landscape and cross-origin iframe to sensor landscape`() {
         assertEquals(
             ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE,
-            WebFullscreenHost.resolveFullscreenOrientation("\"L\"")
+            WebFullscreenHost.resolveFullscreenOrientationOrNull("\"L\"")
         )
         assertEquals(
             ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE,
-            WebFullscreenHost.resolveFullscreenOrientation("\"U\"")
+            WebFullscreenHost.resolveFullscreenOrientationOrNull("\"I\"")
         )
-        assertEquals(
-            ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE,
-            WebFullscreenHost.resolveFullscreenOrientation("null")
-        )
-        assertEquals(
-            ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE,
-            WebFullscreenHost.resolveFullscreenOrientation(null)
-        )
+    }
+
+    @Test
+    fun `resolveFullscreenOrientationOrNull leaves unknown or timed-out main-frame elements unrotated`() {
+        assertNull(WebFullscreenHost.resolveFullscreenOrientationOrNull("\"U\""))
+        assertNull(WebFullscreenHost.resolveFullscreenOrientationOrNull("null"))
+        assertNull(WebFullscreenHost.resolveFullscreenOrientationOrNull(null))
+        assertNull(WebFullscreenHost.resolveFullscreenOrientationOrNull(""))
     }
 
     @Test
@@ -49,9 +50,10 @@ class WebFullscreenHostTest {
     }
 
     @Test
-    fun `orientation detection JS script checks fullscreenElement video dimensions and iframe traversal`() {
+    fun `orientation detection JS script traverses fullscreenElement document shadowRoot and iframes`() {
         val js = WebFullscreenHost.DETECT_VIDEO_ORIENTATION_JS
         assertTrue(js.contains("fullscreenElement"))
+        assertTrue(js.contains("shadowRoot"))
         assertTrue(js.contains("videoWidth"))
         assertTrue(js.contains("videoHeight"))
         assertTrue(js.contains("contentDocument"))

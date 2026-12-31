@@ -13,7 +13,6 @@ import android.webkit.WebView
 import android.widget.FrameLayout
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.view.ViewCompat
-import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import java.util.Locale
@@ -21,14 +20,21 @@ import java.util.Locale
 /**
  * Full-window immersive HTML5 fullscreen host for [MainActivity].
  *
- * Mounts `WebChromeClient.onShowCustomView` directly at the Activity root above all app chrome
- * (`topBar`, `bottomNav`, dividers), hides system status/navigation bars edge-to-edge, auto-selects
- * landscape (`16:9` / cross-origin iframe players) or portrait (`9:16` vertical videos), and
- * restores exact window & inset state upon exit.
+ * Design invariants to prevent SPA fullscreen bounce ("点全屏跳出"):
+ * 1. `MainActivity` stays permanently in edge-to-edge (`decorFitsSystemWindows = false`) and its
+ *    `chromeRoot` / `WebView` dimensions are NOT mutated when entering or exiting fullscreen;
+ *    instead, [containerView] overlays `windowRoot` opaque edge-to-edge on top of all chrome.
+ *    This avoids firing synthetic `window.resize` events that cause responsive React/Modern.js SPAs
+ *    (such as `hongguoduanju.com`) to unmount `document.fullscreenElement`.
+ * 2. Video orientation uses pre-cached `<video>` dimensions (`videoWidth` x `videoHeight`) at `0ms`
+ *    when available, falling back to an async DOM/ShadowDOM/iframe probe. Vertical (`9:16`) videos
+ *    stay in portrait (`SCREEN_ORIENTATION_PORTRAIT`), confirmed horizontal (`16:9`) videos and
+ *    cross-origin `<iframe allowfullscreen>` players rotate to `SCREEN_ORIENTATION_SENSOR_LANDSCAPE`,
+ *    and unknown/timed-out main-frame elements leave orientation untouched instead of forcing a
+ *    destructive rotation.
  */
 class WebFullscreenHost(
-    private val activity: AppCompatActivity,
-    private val onFullscreenStateChanged: (Boolean) -> Unit
+    private val activity: AppCompatActivity
 ) {
     private val mainHandler = Handler(Looper.getMainLooper())
 
@@ -52,21 +58,19 @@ class WebFullscreenHost(
 
     private var savedRequestedOrientation: Int = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
     private var savedKeepScreenOn: Boolean = false
-    private var savedStatusBarColor: Int = Color.WHITE
-    private var savedNavigationBarColor: Int = Color.WHITE
     private var savedCutoutMode: Int = 0
 
-    fun isHosting(view: View?): Boolean = view != null && activeCustomView === view
-
-    fun enter(customView: View, sourceWebView: WebView?) {
+    fun enter(
+        customView: View,
+        sourceWebView: WebView?,
+        knownOrientationHint: String? = null
+    ) {
         val window = activity.window
         val enteringFresh = !isActive
         if (enteringFresh) {
             savedRequestedOrientation = activity.requestedOrientation
             savedKeepScreenOn =
                 (window.attributes.flags and WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON) != 0
-            savedStatusBarColor = window.statusBarColor
-            savedNavigationBarColor = window.navigationBarColor
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
                 savedCutoutMode = window.attributes.layoutInDisplayCutoutMode
             }
@@ -83,10 +87,6 @@ class WebFullscreenHost(
         containerView.bringToFront()
         activeCustomView = customView
 
-        if (enteringFresh) {
-            onFullscreenStateChanged(true)
-        }
-
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
             window.attributes = window.attributes.apply {
@@ -95,15 +95,20 @@ class WebFullscreenHost(
             }
         }
         reassertImmersiveBars()
-        probeAndApplyOrientation(sourceWebView, token)
+
+        val fastTarget = resolveFullscreenOrientationOrNull(knownOrientationHint)
+        if (fastTarget != null) {
+            if (activity.requestedOrientation != fastTarget) {
+                activity.requestedOrientation = fastTarget
+            }
+        } else {
+            probeAndApplyOrientation(sourceWebView, token)
+        }
     }
 
     fun reassertImmersiveBars() {
         if (!isActive) return
         val window = activity.window
-        WindowCompat.setDecorFitsSystemWindows(window, false)
-        window.statusBarColor = Color.BLACK
-        window.navigationBarColor = Color.BLACK
         WindowInsetsControllerCompat(window, window.decorView).apply {
             isAppearanceLightStatusBars = false
             isAppearanceLightNavigationBars = false
@@ -141,18 +146,11 @@ class WebFullscreenHost(
         if (activity.requestedOrientation != savedRequestedOrientation) {
             activity.requestedOrientation = savedRequestedOrientation
         }
-        if (Build.VERSION.SDK_INT < 35) {
-            WindowCompat.setDecorFitsSystemWindows(window, true)
-        }
-        window.statusBarColor = savedStatusBarColor
-        window.navigationBarColor = savedNavigationBarColor
         WindowInsetsControllerCompat(window, window.decorView).apply {
             show(WindowInsetsCompat.Type.systemBars())
             isAppearanceLightStatusBars = true
             isAppearanceLightNavigationBars = true
         }
-
-        onFullscreenStateChanged(false)
     }
 
     private fun cancelOrientationProbe() {
@@ -161,15 +159,12 @@ class WebFullscreenHost(
     }
 
     private fun probeAndApplyOrientation(webView: WebView?, token: Int) {
-        if (webView == null) {
-            applyResolvedOrientation(token, null)
-            return
-        }
-        var applied = false
+        if (webView == null) return
+        var completed = false
         val fallback = Runnable {
-            if (!applied && isActive && sessionToken == token) {
-                applied = true
-                applyResolvedOrientation(token, null)
+            if (!completed && isActive && sessionToken == token) {
+                completed = true
+                // Timed out while main thread/Blink is busy: never force an unverified rotation.
             }
         }
         orientationFallbackRunnable = fallback
@@ -177,47 +172,50 @@ class WebFullscreenHost(
 
         try {
             webView.evaluateJavascript(DETECT_VIDEO_ORIENTATION_JS) { raw ->
-                if (!applied && isActive && sessionToken == token) {
-                    applied = true
+                if (!completed && isActive && sessionToken == token) {
+                    completed = true
                     cancelOrientationProbe()
                     applyResolvedOrientation(token, raw)
                 }
             }
         } catch (_: Exception) {
-            if (!applied && isActive && sessionToken == token) {
-                applied = true
-                cancelOrientationProbe()
-                applyResolvedOrientation(token, null)
-            }
+            completed = true
+            cancelOrientationProbe()
         }
     }
 
     private fun applyResolvedOrientation(token: Int, rawJsResult: String?) {
         if (!isActive || sessionToken != token) return
-        val target = resolveFullscreenOrientation(rawJsResult)
+        val target = resolveFullscreenOrientationOrNull(rawJsResult) ?: return
         if (activity.requestedOrientation != target) {
             activity.requestedOrientation = target
         }
     }
 
     companion object {
-        private const val ORIENTATION_PROBE_TIMEOUT_MS = 120L
+        private const val ORIENTATION_PROBE_TIMEOUT_MS = 600L
 
         /**
-         * Inspects the fullscreen element or active `<video>` across the main document and any
-         * accessible same-origin iframes. Returns `'P'` for vertical (`9:16`) videos, `'L'` for
-         * horizontal (`16:9`) videos, or `'U'` when inside an inaccessible cross-origin iframe.
+         * Inspects the fullscreen element, main document, open ShadowRoots, and same-origin iframes:
+         * - `'P'` : confirmed vertical (`9:16`, `videoHeight > videoWidth`) video
+         * - `'L'` : confirmed horizontal (`16:9` / `1:1`, `videoWidth >= videoHeight`) video
+         * - `'I'` : cross-origin `<iframe allowfullscreen>` video player (e.g. MacCMS drama sites)
+         * - `'U'` : unknown / metadata not yet decoded on a main-frame element (keep current orientation)
          */
         internal val DETECT_VIDEO_ORIENTATION_JS = """
             (function(){
-                function inspectDoc(d) {
-                    if (!d) return null;
-                    var fs = d.fullscreenElement || d.webkitFullscreenElement;
-                    if (fs && fs.tagName === 'VIDEO' && fs.videoWidth > 0 && fs.videoHeight > 0) {
-                        return fs.videoHeight > fs.videoWidth ? 'P' : 'L';
+                function collectVideos(root, out) {
+                    if (!root || !root.querySelectorAll) return;
+                    var list = root.querySelectorAll('video');
+                    for (var i = 0; i < list.length; i++) out.push(list[i]);
+                    var all = root.querySelectorAll('*');
+                    for (var k = 0; k < all.length && k < 600; k++) {
+                        if (all[k].shadowRoot) collectVideos(all[k].shadowRoot, out);
                     }
-                    var scope = fs || d;
-                    var vids = scope.querySelectorAll ? scope.querySelectorAll('video') : [];
+                }
+                function pickBestOrientation(root) {
+                    var vids = [];
+                    collectVideos(root, vids);
                     var best = null, bestScore = 0;
                     for (var i = 0; i < vids.length; i++) {
                         var v = vids[i];
@@ -229,19 +227,45 @@ class WebFullscreenHost(
                             }
                         }
                     }
-                    if (best) {
-                        return best.videoHeight > best.videoWidth ? 'P' : 'L';
+                    return best ? (best.videoHeight > best.videoWidth ? 'P' : 'L') : null;
+                }
+                function inspectDoc(d) {
+                    if (!d) return null;
+                    var fs = d.fullscreenElement || d.webkitFullscreenElement;
+                    if (fs) {
+                        if (fs.tagName === 'VIDEO' && fs.videoWidth > 0 && fs.videoHeight > 0) {
+                            return fs.videoHeight > fs.videoWidth ? 'P' : 'L';
+                        }
+                        var fsRes = pickBestOrientation(fs);
+                        if (fsRes) return fsRes;
+                        if (fs.shadowRoot) {
+                            var srRes = pickBestOrientation(fs.shadowRoot);
+                            if (srRes) return srRes;
+                        }
                     }
-                    var frames = (fs && fs.tagName === 'IFRAME')
-                        ? [fs]
-                        : (d.querySelectorAll ? d.querySelectorAll('iframe') : []);
-                    for (var j = 0; j < frames.length; j++) {
+                    var docRes = pickBestOrientation(d);
+                    if (docRes) return docRes;
+                    if (fs && fs.tagName === 'IFRAME') {
                         try {
-                            var res = inspectDoc(frames[j].contentDocument);
-                            if (res) return res;
+                            var sameOriginRes = inspectDoc(fs.contentDocument);
+                            if (sameOriginRes) return sameOriginRes;
                         } catch (e) {}
+                        return 'I';
                     }
-                    return null;
+                    var frames = d.querySelectorAll ? d.querySelectorAll('iframe') : [];
+                    var sawCrossOriginPlayerFrame = false;
+                    for (var j = 0; j < frames.length; j++) {
+                        var f = frames[j];
+                        try {
+                            var sub = inspectDoc(f.contentDocument);
+                            if (sub) return sub;
+                        } catch (e) {
+                            if (f.hasAttribute('allowfullscreen') || f.hasAttribute('webkitallowfullscreen')) {
+                                sawCrossOriginPlayerFrame = true;
+                            }
+                        }
+                    }
+                    return sawCrossOriginPlayerFrame ? 'I' : null;
                 }
                 return inspectDoc(document) || 'U';
             })();
@@ -252,16 +276,11 @@ class WebFullscreenHost(
             return if (videoHeight > videoWidth) "P" else "L"
         }
 
-        fun resolveFullscreenOrientation(rawJsResult: String?): Int {
-            val normalized = rawJsResult
-                ?.trim()
-                ?.trim('"', '\'')
-                ?.uppercase(Locale.US)
-                .orEmpty()
-            return if (normalized == "P") {
-                ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
-            } else {
-                ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+        fun resolveFullscreenOrientationOrNull(rawJsResult: String?): Int? {
+            return when (rawJsResult?.trim()?.trim('"', '\'')?.uppercase(Locale.US)) {
+                "P" -> ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+                "L", "I" -> ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                else -> null
             }
         }
     }
