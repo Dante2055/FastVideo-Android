@@ -34,7 +34,7 @@ No ads, no accounts, no analytics SDKs, and full **English / 简体中文** UI s
 </p>
 
 - **Automatic HLS, MP4 & Subtitle Detection**: Detects `.m3u8` playlists, direct `.mp4`/`.webm` links, and WebVTT/SRT/ASS subtitle tracks as pages load, groups available resolutions (`1080P / 720P / 480P / 360P`) with estimated file sizes, and marks resolutions you have already downloaded.
-- **Per-Domain Desktop Site Mode (`PC`)**: Toggle Desktop Site mode from the `⋮` menu for sites that block mobile browsers or serve higher bitrates on desktop; FastVideo remembers your choice per domain automatically.
+- **Per-Domain Desktop Site Mode (`PC`) & Edge-to-Edge Fullscreen**: Toggle Desktop Site mode from the `⋮` menu for sites that block mobile browsers or serve higher bitrates on desktop (remembered per domain), and enjoy true edge-to-edge immersive HTML5 video fullscreen with automatic `16:9` / `9:16` orientation handling.
 - **Short Ad-Clip Filtering**: Sorts detected streams by duration so the main video stays on top; once a full video (`≥ 60s` or `≥ 20 MB`) is found, short preview/ad clips (`≤ 15s`) are hidden automatically.
 - **Ad & Popup Blocking**: Blocks common ad domains, tracking scripts, and floating overlay traps while keeping normal user-clicked links working.
 - **Play Without Downloading**: Tap **Play** in the sniff panel to stream any detected resolution (with online subtitles) directly in the built-in player without saving to disk.
@@ -162,7 +162,8 @@ app/src/main/java/com/jinbit/fastvideo/
     ├── PlayerActivity.kt           # ExoPlayer UI, 1x-8x Sonic speed control & playlist drawer
     ├── PlayerPlaybackPolicy.kt     # Low-latency local buffer & keyframe-aligned seek policy
     ├── PlayerStatusCluster.kt      # Fullscreen top-right system clock & vector battery indicator
-    └── PlayerSubtitleController.kt # Embedded & external CC subtitle track selector & styling
+    ├── PlayerSubtitleController.kt # Embedded & external CC subtitle track selector & styling
+    └── WebFullscreenHost.kt        # Edge-to-edge HTML5 webpage fullscreen host & aspect-ratio orientation
 ```
 
 ---

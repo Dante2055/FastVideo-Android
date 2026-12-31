@@ -1,16 +1,16 @@
 {
-  "versionCode": 42,
-  "versionName": "1.5.3",
-  "tagName": "v1.5.3",
-  "apkName": "FastVideo-v1.5.3.apk",
-  "apkSize": 4762710,
-  "sha256": "b1a46edbc664fa1de4c9075dc5fd1a260a4a39f0d8a387f8b46ca3aaa69485f2",
-  "apkUrl": "https://github.com/Dante2055/FastVideo-Android/releases/download/v1.5.3/FastVideo-v1.5.3.apk",
-  "htmlUrl": "https://github.com/Dante2055/FastVideo-Android/releases/tag/v1.5.3",
+  "versionCode": 44,
+  "versionName": "1.6.0",
+  "tagName": "v1.6.0",
+  "apkName": "FastVideo-v1.6.0.apk",
+  "apkSize": 4952345,
+  "sha256": "920db7a88fadbb2ab885ffb3506be317b195dc9bfd5451c1fbb074bdbff19500",
+  "apkUrl": "https://github.com/Dante2055/FastVideo-Android/releases/download/v1.6.0/FastVideo-v1.6.0.apk",
+  "htmlUrl": "https://github.com/Dante2055/FastVideo-Android/releases/tag/v1.6.0",
   "mirrorPrefixes": [
     "https://ghfast.top/",
     "https://gh-proxy.com/"
   ],
-  "notesZh": "• 全屏播放器新增右上角实时时间与电量显示：无需下拉系统通知栏即可查看当前时间、电池余量（低电黄/红分级预警）与充电闪电状态\n• 零轮询省电与挖孔安全区适配：采用系统广播事件驱动更新，自动避让横竖屏摄像头挖孔并随控制栏与锁屏键同步显隐",
-  "notesEn": "• Added top-right system clock & vector battery indicator in fullscreen player: check current time, battery fill level (low/critical color alerts), and charging bolt without pulling down the system shade\n• Zero-polling & display-cutout aware: event-driven broadcast updates while active, avoiding camera punch-holes across portrait/landscape and hiding automatically when controls lock"
+  "notesZh": "• 新增 1–10 任务并发下载队列（默认同时下载 5 个）：支持自动排队接力、封装阶段提前腾出下载槽位、长按插队优先下载及全部继续/全部暂停\n• 断点合卷模式进程内高速封装：采用零 IPC Media3 TsExtractor 与 4 字节 Annex-B/VCL 帧规范化管线，大幅提升大体积视频合并速度并消除硬解花屏与崩溃\n• 外挂字幕嗅探与无损内封 MP4：自动识别网页 WebVTT/SRT/ASS 字幕轨，支持在线套挂或无损写入 MP4 软字幕轨（tx3g），播放器新增 CC 字幕切换\n• 浏览器新增按域名记忆的电脑端模式（PC）与纯黑无边沉浸式网页全屏（智能适配 16:9 横屏与 9:16 竖屏）\n• 优化本地视频播放：移除本地假缓冲灰条，长关键帧间距视频拖动秒跳不卡顿",
+  "notesEn": "• Configurable 1–10 Task Download Queue (default 5): automatic FIFO scheduling, instant network-slot handoff when entering local MP4 muxing, Jump Queue, and Resume All / Pause All\n• High-Speed In-Process .pack Remuxing: zero-IPC Media3 TsExtractor pipeline with 4-byte Annex-B/VCL frame normalization for fast large-file merging without hardware-decoder artifacts\n• Subtitle Sniffing & Lossless MP4 Soft-Subtitles: detects WebVTT/SRT/ASS tracks for online streaming or lossless tx3g MP4 embedding with an in-player CC switcher\n• Per-Domain Desktop Site Mode (PC) & Edge-to-Edge HTML5 Fullscreen: remembers desktop mode per domain and supports full-bleed immersive webpage fullscreen with smart 16:9 / 9:16 orientation\n• Instant Local Video Scrubbing: hides redundant buffer progress on local files and uses directional keyframe seek tolerances for lag-free scrubbing on long-GOP videos"
 }
