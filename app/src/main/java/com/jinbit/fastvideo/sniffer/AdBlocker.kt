@@ -133,7 +133,15 @@ object AdBlocker {
         "hm.baidu.com",
         "fclick.baidu.com",
         "pos.baidu.com",
-        "cpro.baidu.com"
+        "cpro.baidu.com",
+        "gglm.dog",
+        "8x6bhgg.com",
+        "u8rp6zd.com",
+        "7eqcow.com",
+        "coief5g.com",
+        "y41gqns.com",
+        "im848v4.com",
+        "06k3zie.com"
     )
 
     private val BLOCKED_URL_KEYWORDS = listOf(
@@ -160,7 +168,23 @@ object AdBlocker {
         "spot_id=",
         "utm_medium=cams",
         "utm_campaign=cams",
-        "?iframeid="
+        "?iframeid=",
+        "yloaotys"
+    )
+
+    /**
+     * Domain-rotation-proof signatures for Chinese CMS anti-adblock mobile alliances (e.g. gglm.dog):
+     * - `:8005/sc/<zoneId>`, `:8005/d/<zoneId>`, `:8005/cc/<zoneId>` script/config/click-hijack endpoints
+     * - `:20095/<zoneId>` WebSocket remote-eval ad push channels
+     * - `/cc/<zoneId>?...is_not=1&target=1` touch-hijack forced redirects on any port/domain
+     */
+    private val ROTATING_PORT_AD_REGEX = Regex(
+        """:(?:8005/(?:sc|d|cc)/\d{2,10}|20095/\d{2,10})(?:$|[/?#])""",
+        RegexOption.IGNORE_CASE
+    )
+    private val ROTATING_CLICK_HIJACK_PATH_REGEX = Regex(
+        """/cc/\d{2,10}\?""",
+        RegexOption.IGNORE_CASE
     )
 
     private val JS_REGEX_META = Regex("""[\\/.+*?^$\(\)\[\]\{\}|]""")
@@ -230,6 +254,12 @@ object AdBlocker {
         }
         val lower = rawUrl.lowercase()
         if (BLOCKED_URL_KEYWORDS.any { lower.contains(it) }) return true
+        if (ROTATING_PORT_AD_REGEX.containsMatchIn(lower)) return true
+        if (lower.contains("is_not=") && lower.contains("target=") &&
+            ROTATING_CLICK_HIJACK_PATH_REGEX.containsMatchIn(lower)
+        ) {
+            return true
+        }
         // Rotating-domain AdCash anti-adblock popunder payload (/gd/<zoneId>?md=eyJ...)
         return lower.contains("/gd/") && lower.contains("?md=eyj")
     }
@@ -262,8 +292,10 @@ object AdBlocker {
         }
         if (!currentPageUrl.isNullOrBlank()) {
             try {
-                val curHost = Uri.parse(currentPageUrl).host?.lowercase()?.removePrefix("www.").orEmpty()
-                val dstHost = Uri.parse(targetUrl).host?.lowercase()?.removePrefix("www.").orEmpty()
+                val curHost = (Uri.parse(currentPageUrl)?.host?.takeIf { it.isNotEmpty() }
+                    ?: extractHostFast(currentPageUrl)).lowercase().removePrefix("www.")
+                val dstHost = (Uri.parse(trimmed)?.host?.takeIf { it.isNotEmpty() }
+                    ?: extractHostFast(trimmed)).lowercase().removePrefix("www.")
                 if (curHost.isNotBlank() && dstHost.isNotBlank() && curHost != dstHost) {
                     if (dstHost.contains("live") && (dstHost.contains("cam") || dstHost.contains("girl") || dstHost.contains("chat"))) {
                         return true

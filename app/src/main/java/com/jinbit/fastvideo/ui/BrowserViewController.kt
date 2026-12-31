@@ -1349,7 +1349,49 @@ class BrowserViewController(
             (function() {
                 $desktopEnvSnippet
                 var AD_RE = /${AdBlocker.jsAdRegexPattern}/i;
-                var NAV_AD_RE = /\/out\/|aff_id=|popunder=|utm_medium=cams|utm_campaign=cams/i;
+                var NAV_AD_RE = /\/out\/|aff_id=|popunder=|utm_medium=cams|utm_campaign=cams|:8005\/(?:sc|d|cc)\/\d+|\/cc\/\d+\?[^\s]*is_not=/i;
+                var ROTATING_WS_AD_RE = /:20095\/\d+(?:$|[/?#])/i;
+
+                if ($adEnabled) {
+                    try {
+                        window.yloaotys_is_ws = 1;
+                        window.yloaotys_is_kk = 1;
+                    } catch(e) {}
+                    try {
+                        if (window.WebSocket && !window.__fvWsGuarded) {
+                            window.__fvWsGuarded = true;
+                            var OrigWS = window.WebSocket;
+                            var WrappedWS = function(url, protocols) {
+                                var uStr = String(url || '');
+                                if (AD_RE.test(uStr) || ROTATING_WS_AD_RE.test(uStr)) {
+                                    throw new Error('Blocked ad websocket');
+                                }
+                                return arguments.length > 1 ? new OrigWS(url, protocols) : new OrigWS(url);
+                            };
+                            WrappedWS.prototype = OrigWS.prototype;
+                            WrappedWS.CONNECTING = OrigWS.CONNECTING;
+                            WrappedWS.OPEN = OrigWS.OPEN;
+                            WrappedWS.CLOSING = OrigWS.CLOSING;
+                            WrappedWS.CLOSED = OrigWS.CLOSED;
+                            window.WebSocket = WrappedWS;
+                        }
+                    } catch(e) {}
+                }
+
+                function disarmInlineJsonAdConfigs(root) {
+                    if (!$adEnabled || !root || !root.querySelectorAll) return;
+                    try {
+                        var jsonScripts = root.querySelectorAll('script[type="application/json"][id]');
+                        for (var i = 0; i < jsonScripts.length; i++) {
+                            var s = jsonScripts[i];
+                            var sid = (s.id || '').toLowerCase();
+                            if (sid === 'kan-ads' || /(?:^|[-_])ads$/.test(sid)) {
+                                if (s.textContent !== '[]') s.textContent = '[]';
+                            }
+                        }
+                    } catch(e) {}
+                }
+                disarmInlineJsonAdConfigs(document);
 
                 try {
                     window.open = function(u) {
@@ -1386,7 +1428,7 @@ class BrowserViewController(
                         'iframe[src*="juicyads"], iframe[src*="adsterra"], iframe[src*="clickadilla"], iframe[src*="traffic"],',
                         'iframe[src*="lovense"], iframe[src*="bongacams"], iframe[src*="livejasmin"], iframe[src*="spot_id="],',
                         'img[src*="doppiocdn"], img[src*="strpst"], img[src*="bcrncdn"], video[src*="doppiocdn"], video[src*="bcrncdn"],',
-                        '[id*="exo_"], [class*="exo-native"], [id*="ts_ad"], [class*="ts-outstream"], [class*="popunder"] {',
+                        '[id*="exo_"], [class*="exo-native"], [id*="ts_ad"], [class*="ts-outstream"], [class*="popunder"], .yloaotys_b {',
                         '  display: none !important; visibility: hidden !important; height: 0 !important; max-height: 0 !important; overflow: hidden !important; pointer-events: none !important;',
                         '}'
                     ].join('\n');
@@ -1503,6 +1545,54 @@ class BrowserViewController(
                 function sweepRoot(root) {
                     if (!$adEnabled || !root || !root.querySelectorAll) return;
                     injectCssInto(root);
+                    disarmInlineJsonAdConfigs(root);
+
+                    try {
+                        window.yloaotys_is_ws = 1;
+                        window.yloaotys_is_kk = 1;
+                    } catch(e) {}
+
+                    // 1. Remove anti-adblock sprite stylesheets (#yloaotys_style_id or max-z-index base64 tile sheets)
+                    var styles = root.querySelectorAll('style');
+                    for (var sIdx = 0; sIdx < styles.length; sIdx++) {
+                        var stEl = styles[sIdx];
+                        if (stEl.id === '__fv_adblock_style') continue;
+                        if (stEl.id === 'yloaotys_style_id') {
+                            killNode(stEl);
+                            continue;
+                        }
+                        var stTxt = stEl.textContent || '';
+                        if (stTxt.indexOf('214748364') !== -1 &&
+                            (stTxt.indexOf('~ .') !== -1 || stTxt.indexOf('data:image/') !== -1)) {
+                            killNode(stEl);
+                        }
+                    }
+
+                    // 2. Remove overlays injected outside <head>/<body> (e.g. body.insertAdjacentElement('afterend', ...))
+                    if (root === document && document.documentElement && document.documentElement.children) {
+                        var rootKids = Array.prototype.slice.call(document.documentElement.children);
+                        for (var rk = 0; rk < rootKids.length; rk++) {
+                            var rChild = rootKids[rk];
+                            var rTag = rChild.tagName;
+                            if (rTag !== 'HEAD' && rTag !== 'BODY') {
+                                killNode(rChild);
+                            }
+                        }
+                    }
+
+                    // 3. Remove hyphenless HTMLUnknownElement junk tags invented by anti-adblock scripts (<randomq>, <randomc>, <randomm>)
+                    if (typeof HTMLUnknownElement !== 'undefined' && document.body) {
+                        var bodyKids = Array.prototype.slice.call(document.body.children);
+                        for (var bk = 0; bk < bodyKids.length; bk++) {
+                            var bEl = bodyKids[bk];
+                            if ((bEl instanceof HTMLUnknownElement) && bEl.tagName.indexOf('-') === -1) {
+                                var bcs = window.getComputedStyle(bEl);
+                                if (bcs.position === 'fixed' || (bEl.childElementCount === 0 && (bEl.textContent || '').trim() === '')) {
+                                    killNode(bEl);
+                                }
+                            }
+                        }
+                    }
 
                     var iframes = root.querySelectorAll('iframe');
                     for (var i = 0; i < iframes.length; i++) {
@@ -1542,10 +1632,35 @@ class BrowserViewController(
 
                         if (el.childElementCount > 28) continue;
 
+                        if (el.classList && el.classList.contains('yloaotys_b')) {
+                            killNode(el);
+                            continue;
+                        }
+
                         var cs = window.getComputedStyle(el);
+                        var zIdx = parseInt(cs.zIndex || '0', 10) || 0;
+                        if (cs.position === 'fixed' && el.childElementCount === 0 &&
+                            (el.textContent || '').trim() === '' &&
+                            !el.getAttribute('role') && !el.getAttribute('aria-label')) {
+                            var op = parseFloat(cs.opacity || '1');
+                            var rf = el.getBoundingClientRect();
+                            // 4a. Transparent touch-hijack grids (e.g. 4x10 opacity:0.01 tiles or full-screen invisible overlays)
+                            if (op <= 0.05 && zIdx >= 10 && rf.width > 0 && rf.height > 0) {
+                                killNode(el);
+                                continue;
+                            }
+                            // 4b. Sliced 10%-width base64 CSS-sprite banner tiles & max-z-index click traps (z-index >= 2000000000)
+                            if (zIdx >= 2000000000 &&
+                                ((cs.backgroundImage && cs.backgroundImage.indexOf('data:image/') !== -1) ||
+                                    (rf.width > 0 && rf.width <= window.innerWidth * 0.16))) {
+                                killNode(el);
+                                continue;
+                            }
+                        }
+
                         if (!el.id && !el.className &&
                             (cs.position === 'fixed' || cs.position === 'absolute') &&
-                            parseInt(cs.zIndex || '0', 10) >= 900) {
+                            zIdx >= 900) {
                             var r0 = el.getBoundingClientRect();
                             var isInvisible = parseFloat(cs.opacity || '1') < 0.05 ||
                                 cs.backgroundColor === 'transparent' || cs.backgroundColor === 'rgba(0, 0, 0, 0)';
