@@ -46,7 +46,7 @@ No ads, no accounts, no analytics SDKs, and full **English / 简体中文** UI s
   <img src="docs/images/03-downloader-engine-en.png" alt="1-32 Thread Downloader & Settings" width="100%" />
 </p>
 
-- **Configurable Download Queue (Default `5`, `1–10` Active Tasks)**: Queue multiple episodes at once; excess tasks wait automatically in FIFO order, hand off network slots immediately when a finished download enters local MP4 muxing, and support **Jump Queue** plus **Resume All / Pause All** from the card long-press menu.
+- **Configurable Download Queue (Default `5`, `1–10` Active Tasks)**: Queue multiple episodes at once; excess tasks wait automatically in FIFO order, hand off network slots immediately when a finished download enters local MP4 muxing, and support **Batch Multi-Select** (`Select All / Invert / Delete`), **Jump Queue**, and **Resume All / Pause All** from the card long-press menu.
 - **Two Write Modes (Toggle in Settings)**:
   - **Streaming Direct-Write (Default)**: Writes HLS segments straight into the target `.mp4` as they arrive—no merge wait at the end and minimal extra disk usage (does not keep pause checkpoints).
   - **Resumable `.pack` Mode**: Turn off Streaming Direct-Write to save 64-segment checkpoints on disk so paused or interrupted downloads resume across app restarts, then merge in-process at full flash I/O speed via Media3 `TsExtractor`.
@@ -64,7 +64,7 @@ No ads, no accounts, no analytics SDKs, and full **English / 简体中文** UI s
 - **1x–8x Playback with Audible Speech**: Speed menu (`1x / 2x / 3x / 4x / 6x / 8x`) plus press-and-hold temporary fast-forward (default `3x`, configurable in Settings). Speech stays pitch-corrected and audible even at `6x` and `8x`.
 - **Live HW / SW Decoder & `CC` Subtitle Switch**: Uses hardware decoding by default for battery efficiency with a one-tap **HW / SW** toggle, an on-screen `CC` subtitle track switcher (for embedded `tx3g` or companion `.srt`/`.vtt`/`.ass` files), and a subtle top-right system clock & battery indicator.
 - **Touch Controls & Playlist Drawer**: Quick jump bar (`10s / 1m / 10m`), double-tap center to pause/resume, double-tap sides to seek `15s`, horizontal swipe to scrub, vertical swipe for brightness/volume, and a right-side folder playlist drawer (`List Loop / Shuffle / Single Loop`).
-- **Internal Storage + USB OTG Library**: Scans device folders and plugged-in Type-C USB drives / SD cards, filters out `< 1 MB` cache clips, lets you show or hide specific folders, and switches to a 2-column grid on tablets.
+- **Internal Storage + USB OTG Library**: Scans device folders and plugged-in Type-C USB drives / SD cards, filters out `< 1 MB` cache clips, lets you show or hide specific folders, supports long-press **Multi-Select Bulk Deletion** (with companion subtitle cleanup), and switches to a 2-column grid on tablets.
 
 ---
 
@@ -125,6 +125,7 @@ app/src/main/java/com/jinbit/fastvideo/
 │   ├── DownloadQueueScheduler.kt   # Bounded 1-10 task FIFO scheduler, priority jump & early mux slot handoff
 │   ├── DownloadRepository.kt       # Queue persistence, bookmarks, desktop domains & app preferences
 │   ├── DownloadService.kt          # Foreground download service, wake-lock & queue orchestration
+│   ├── DownloadTaskFiles.kt        # Independent worker-awaited partial/output file cleanup guard
 │   ├── HlsMuxDownloader.kt         # 1-32 thread HLS/MP4 downloader, stream-direct & .pack recovery
 │   └── InProcessTsMuxSession.kt    # Zero-IPC Media3 TsExtractor in-process MP4 remuxing engine
 ├── model/
@@ -158,6 +159,10 @@ app/src/main/java/com/jinbit/fastvideo/
     ├── SniffBottomSheet.kt         # Resolution & subtitle picker (stream / download / link refresh)
     ├── DownloadsViewController.kt  # Download cards, queue rank display & inline 'Source ›' jump
     ├── VideosViewController.kt     # Local video search, folder visibility filter & tablet grid
+    ├── ListSelection.kt            # Filtered-dataset multi-select state & stale-dialog guard
+    ├── MultiSelectBar.kt           # Contextual multi-select header, summary footer & row indicators
+    ├── SelectionTargets.kt         # Selection summary & confirmation identity comparators
+    ├── LocalVideoDeletion.kt       # Background video & shared-safe companion subtitle deletion
     ├── VideoThumbLoader.kt         # Memory + disk cached video thumbnail loader
     ├── PlayerActivity.kt           # ExoPlayer UI, 1x-8x Sonic speed control & playlist drawer
     ├── PlayerPlaybackPolicy.kt     # Low-latency local buffer & keyframe-aligned seek policy

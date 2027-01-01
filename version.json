@@ -1,16 +1,16 @@
 {
-  "versionCode": 44,
-  "versionName": "1.6.0",
-  "tagName": "v1.6.0",
-  "apkName": "FastVideo-v1.6.0.apk",
-  "apkSize": 4952345,
-  "sha256": "920db7a88fadbb2ab885ffb3506be317b195dc9bfd5451c1fbb074bdbff19500",
-  "apkUrl": "https://github.com/Dante2055/FastVideo-Android/releases/download/v1.6.0/FastVideo-v1.6.0.apk",
-  "htmlUrl": "https://github.com/Dante2055/FastVideo-Android/releases/tag/v1.6.0",
+  "versionCode": 46,
+  "versionName": "1.6.1",
+  "tagName": "v1.6.1",
+  "apkName": "FastVideo-v1.6.1.apk",
+  "apkSize": 4986001,
+  "sha256": "a02c4329143258fc273a37a57260e14969cf3e1725226aade7331d96ae42d50e",
+  "apkUrl": "https://github.com/Dante2055/FastVideo-Android/releases/download/v1.6.1/FastVideo-v1.6.1.apk",
+  "htmlUrl": "https://github.com/Dante2055/FastVideo-Android/releases/tag/v1.6.1",
   "mirrorPrefixes": [
     "https://ghfast.top/",
     "https://gh-proxy.com/"
   ],
-  "notesZh": "• 新增 1–10 任务并发下载队列（默认同时下载 5 个）：支持自动排队接力、封装阶段提前腾出下载槽位、长按插队优先下载及全部继续/全部暂停\n• 断点合卷模式进程内高速封装：采用零 IPC Media3 TsExtractor 与 4 字节 Annex-B/VCL 帧规范化管线，大幅提升大体积视频合并速度并消除硬解花屏与崩溃\n• 外挂字幕嗅探与无损内封 MP4：自动识别网页 WebVTT/SRT/ASS 字幕轨，支持在线套挂或无损写入 MP4 软字幕轨（tx3g），播放器新增 CC 字幕切换\n• 浏览器新增按域名记忆的电脑端模式（PC）与纯黑无边沉浸式网页全屏（智能适配 16:9 横屏与 9:16 竖屏）\n• 优化本地视频播放：移除本地假缓冲灰条，长关键帧间距视频拖动秒跳不卡顿",
-  "notesEn": "• Configurable 1–10 Task Download Queue (default 5): automatic FIFO scheduling, instant network-slot handoff when entering local MP4 muxing, Jump Queue, and Resume All / Pause All\n• High-Speed In-Process .pack Remuxing: zero-IPC Media3 TsExtractor pipeline with 4-byte Annex-B/VCL frame normalization for fast large-file merging without hardware-decoder artifacts\n• Subtitle Sniffing & Lossless MP4 Soft-Subtitles: detects WebVTT/SRT/ASS tracks for online streaming or lossless tx3g MP4 embedding with an in-player CC switcher\n• Per-Domain Desktop Site Mode (PC) & Edge-to-Edge HTML5 Fullscreen: remembers desktop mode per domain and supports full-bleed immersive webpage fullscreen with smart 16:9 / 9:16 orientation\n• Instant Local Video Scrubbing: hides redundant buffer progress on local files and uses directional keyframe seek tolerances for lag-free scrubbing on long-GOP videos"
+  "notesZh": "• 下载队列与本地视频库新增多选批量管理：支持全选、反选、实时体积汇总与批量删除（下载队列区分「连文件一起删 / 仅移除记录」并原子释放排队槽位；本地视频库后台异步清理同名字幕且不误删共用字幕）\n• 升级浏览器反屏蔽广告与触控劫持拦截：新增动态轮换端口/路径协议特征拦截，自动清除高优先级 Base64 切片悬浮条、透明触控劫持网格与底部推广浮窗",
+  "notesEn": "• Batch Multi-Select for Downloads & Local Library: supports Select All, Invert, live size summary, and safe bulk deletion (atomic queue cancellation with record-only vs file deletion in Downloads; background IO deletion with smart shared-subtitle preservation in Library)\n• Stronger Anti-Adblock & Touch-Hijack Protection: blocks rotating-domain port/path ad endpoints and cleans sliced Base64 CSS-sprite banners, transparent touch-hijack grids, and fixed bottom promo overlays"
 }
