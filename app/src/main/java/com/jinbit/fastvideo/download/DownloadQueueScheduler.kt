@@ -154,13 +154,16 @@ class DownloadQueueScheduler(
         return buildDiff(toStartOrResume = promoted)
     }
 
+    fun onTaskStopped(taskId: String): ScheduleDiff = onTasksStopped(setOf(taskId))
+
+    /** Remove every selected queue entry before filling slots so no cancelled job is promoted. */
     @Synchronized
-    fun onTaskStopped(taskId: String): ScheduleDiff {
-        activeDownloadingIds.remove(taskId)
-        activeMuxingIds.remove(taskId)
-        waitingQueueIds.remove(taskId)
-        val promoted = drainWaitingToCapacity()
-        return buildDiff(toStartOrResume = promoted)
+    fun onTasksStopped(taskIds: Set<String>): ScheduleDiff {
+        if (taskIds.isEmpty()) return snapshot()
+        activeDownloadingIds.removeAll(taskIds)
+        activeMuxingIds.removeAll(taskIds)
+        waitingQueueIds.removeAll(taskIds)
+        return buildDiff(toStartOrResume = drainWaitingToCapacity())
     }
 
     /**

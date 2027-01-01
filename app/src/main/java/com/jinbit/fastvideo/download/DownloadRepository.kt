@@ -422,12 +422,14 @@ object DownloadRepository {
         return updated
     }
 
+    fun removeTaskRecord(taskId: String): DownloadTask? =
+        removeTaskRecords(setOf(taskId)).firstOrNull()
+
     @Synchronized
-    fun removeTaskRecord(taskId: String): DownloadTask? {
-        val list = _tasks.value.toMutableList()
-        val removed = list.firstOrNull { it.id == taskId } ?: return null
-        list.removeAll { it.id == taskId }
-        val snapshot = list.toList()
+    fun removeTaskRecords(taskIds: Set<String>): List<DownloadTask> {
+        if (taskIds.isEmpty()) return emptyList()
+        val (removed, snapshot) = _tasks.value.partition { it.id in taskIds }
+        if (removed.isEmpty()) return emptyList()
         val gen = ++nextSnapshotGen
         _tasks.value = snapshot
         persistTasksNow(snapshot, gen)
@@ -435,29 +437,8 @@ object DownloadRepository {
     }
 
     fun deleteTaskFilesOnDisk(removed: DownloadTask, deleteOutputFile: Boolean) {
-        val target = File(removed.targetPath)
-        val parent = target.parentFile
-        val baseNoExt = target.nameWithoutExtension
-        if (deleteOutputFile) {
-            target.delete()
-            File("${removed.targetPath}.part").delete()
-            if (parent != null) {
-                File(parent, "$baseNoExt.ts.part").delete()
-                File(parent, "$baseNoExt.ts").takeIf { target.extension.equals("ts", true) }?.delete()
-                File(parent, "$baseNoExt.srt").delete()
-            }
-            if (::appContext.isInitialized) {
-                HlsMuxDownloader.taskCacheDir(appContext, removed.id).deleteRecursively()
-            }
-        } else if (removed.status != TaskStatus.COMPLETED) {
-            File("${removed.targetPath}.part").delete()
-            if (parent != null) {
-                File(parent, "$baseNoExt.ts.part").delete()
-            }
-            if (::appContext.isInitialized) {
-                HlsMuxDownloader.taskCacheDir(appContext, removed.id).deleteRecursively()
-            }
-        }
+        val cache = if (::appContext.isInitialized) HlsMuxDownloader.taskCacheDir(appContext, removed.id) else null
+        DownloadTaskFiles.delete(removed, deleteOutputFile, cache)
     }
 
     @Synchronized

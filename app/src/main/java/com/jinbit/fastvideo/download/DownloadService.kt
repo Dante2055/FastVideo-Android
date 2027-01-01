@@ -38,6 +38,7 @@ class DownloadService : Service() {
     private val activeJobs = ConcurrentHashMap<String, Job>()
     private val pauseGates = ConcurrentHashMap<String, HlsMuxDownloader.TaskPauseGate>()
     private val scheduler = DownloadQueueScheduler(DownloadRepository.maxConcurrentDownloads.value)
+    private var pendingCleanups = 0
     private val isForegroundPromoted = AtomicBoolean(false)
     private val lastNotifEmitMs = AtomicLong(0L)
     private var wakeLock: PowerManager.WakeLock? = null
@@ -121,9 +122,8 @@ class DownloadService : Service() {
             }
 
             ACTION_CANCEL -> {
-                val id = intent.getStringExtra(EXTRA_TASK_ID) ?: return START_NOT_STICKY
-                val deleteFile = intent.getBooleanExtra(EXTRA_DELETE_FILE, true)
-                cancelTaskJob(id, deleteFile = deleteFile)
+                val ids = intent.getStringArrayListExtra(EXTRA_TASK_IDS).orEmpty().toHashSet()
+                cancelTaskJobs(ids, deleteFile = intent.getBooleanExtra(EXTRA_DELETE_FILE, false))
             }
 
             ACTION_UPDATE_CONCURRENCY -> {
@@ -253,6 +253,8 @@ class DownloadService : Service() {
                                     pauseGate.resume()
                                 }
                                 synchronized(serviceLock) {
+                                    // Cancellation may have taken ownership while this callback waited.
+                                    if (activeJobs[taskId] !== launchedJob) return
                                     val muxDiff = scheduler.onTaskEnteredMuxing(taskId)
                                     if (muxDiff != null) {
                                         applyScheduleDiffLocked(muxDiff)
@@ -459,20 +461,23 @@ class DownloadService : Service() {
         checkStopForeground()
     }
 
-    private fun cancelTaskJob(taskId: String, deleteFile: Boolean) {
-        val jobToCancel: Job?
+    private fun cancelTaskJobs(taskIds: Set<String>, deleteFile: Boolean) {
         synchronized(serviceLock) {
-            pauseGates.remove(taskId)?.resume()
-            jobToCancel = activeJobs.remove(taskId)
-            jobToCancel?.cancel()
-            val diff = scheduler.onTaskStopped(taskId)
-            applyScheduleDiffLocked(diff)
-        }
-        val removed = DownloadRepository.removeTaskRecord(taskId)
-        if (removed != null) {
-            scope.launch {
-                runCatching { jobToCancel?.cancelAndJoin() }
-                DownloadRepository.deleteTaskFilesOnDisk(removed, deleteOutputFile = deleteFile)
+            val workers = taskIds.mapNotNull { id ->
+                val job = activeJobs.remove(id)
+                job?.cancel()
+                pauseGates.remove(id)?.resume()
+                job
+            }
+            val removed = DownloadRepository.removeTaskRecords(taskIds)
+            applyScheduleDiffLocked(scheduler.onTasksStopped(taskIds))
+            if (removed.isNotEmpty()) {
+                pendingCleanups++
+                DownloadTaskFiles.cleanAfterStop(applicationContext, removed, workers, deleteFile)
+                    .invokeOnCompletion {
+                        synchronized(serviceLock) { pendingCleanups-- }
+                        checkStopForeground()
+                    }
             }
         }
         refreshForegroundNotification(force = true, allowForegroundStart = false)
@@ -513,7 +518,7 @@ class DownloadService : Service() {
                 job.isActive && pauseGates[id]?.isPaused != true
             }
             shouldStopFg = !hasUnpausedRunning && scheduler.activeDownloadCount() == 0 && scheduler.activeMuxingCount() == 0
-            shouldStopSelf = shouldStopFg && activeJobs.isEmpty() && scheduler.queuedCount() == 0
+            shouldStopSelf = shouldStopFg && activeJobs.isEmpty() && scheduler.queuedCount() == 0 && pendingCleanups == 0
             if (shouldStopFg) {
                 releaseWakeLock()
             }
@@ -661,6 +666,7 @@ class DownloadService : Service() {
         private const val ACTION_CANCEL = "com.jinbit.fastvideo.CANCEL"
         private const val ACTION_UPDATE_CONCURRENCY = "com.jinbit.fastvideo.UPDATE_CONCURRENCY"
         private const val EXTRA_TASK_ID = "task_id"
+        private const val EXTRA_TASK_IDS = "task_ids"
         private const val EXTRA_FORCE_RESTART = "force_restart"
         private const val EXTRA_DELETE_FILE = "delete_file"
         private const val EXTRA_MAX_CONCURRENT = "max_concurrent"
@@ -746,11 +752,15 @@ class DownloadService : Service() {
             )
         }
 
-        fun cancel(context: Context, taskId: String, deleteFile: Boolean = true) {
+        fun cancel(context: Context, taskId: String, deleteFile: Boolean = true) =
+            cancelBatch(context, listOf(taskId), deleteFile)
+
+        fun cancelBatch(context: Context, taskIds: List<String>, deleteFile: Boolean) {
+            if (taskIds.isEmpty()) return
             context.startService(
                 Intent(context, DownloadService::class.java).apply {
                     action = ACTION_CANCEL
-                    putExtra(EXTRA_TASK_ID, taskId)
+                    putStringArrayListExtra(EXTRA_TASK_IDS, ArrayList(taskIds))
                     putExtra(EXTRA_DELETE_FILE, deleteFile)
                 }
             )

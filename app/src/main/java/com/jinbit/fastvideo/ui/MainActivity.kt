@@ -63,6 +63,13 @@ class MainActivity : AppCompatActivity() {
     private lateinit var tvDownloadBadge: TextView
     private var currentTab = 0
     private var tabsPromotedToResident = false
+    private var keyboardVisible = false
+    private val currentSelection: MultiSelectBar<*>?
+        get() = when (currentTab) {
+            1 -> downloadsController.selection
+            2 -> videosController.selection
+            else -> null
+        }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -75,11 +82,11 @@ class MainActivity : AppCompatActivity() {
             onLanguageChanged = { refreshLanguageTexts() },
             onDownloadEnqueued = {}
         )
-        downloadsController = DownloadsViewController(this, lifecycleScope) { originUrl ->
+        downloadsController = DownloadsViewController(this, lifecycleScope, ::syncBottomNavigation) { originUrl ->
             switchTab(0)
             browserController.openOrFocusOriginUrl(originUrl)
         }
-        videosController = VideosViewController(this, lifecycleScope)
+        videosController = VideosViewController(this, lifecycleScope, ::syncBottomNavigation)
 
         buildMainLayout()
         switchTab(intent?.getIntExtra("open_tab", 0) ?: 0)
@@ -90,6 +97,7 @@ class MainActivity : AppCompatActivity() {
                 if (browserController.exitFullscreenIfActive()) {
                     return
                 }
+                if (currentSelection?.finish() == true) return
                 if (currentTab == 0 && browserController.handleBackPressed()) {
                     return
                 }
@@ -276,19 +284,19 @@ class MainActivity : AppCompatActivity() {
         }
 
         ViewCompat.setOnApplyWindowInsetsListener(chromeRoot) { v, insets ->
-            val imeVisible = insets.isVisible(WindowInsetsCompat.Type.ime())
+            keyboardVisible = insets.isVisible(WindowInsetsCompat.Type.ime())
             val topSys = insets.getInsetsIgnoringVisibility(
                 WindowInsetsCompat.Type.statusBars() or WindowInsetsCompat.Type.displayCutout()
             )
             val navBars = insets.getInsetsIgnoringVisibility(WindowInsetsCompat.Type.navigationBars())
-            val imeBottom = if (imeVisible) insets.getInsets(WindowInsetsCompat.Type.ime()).bottom else 0
+            val imeBottom = if (keyboardVisible) insets.getInsets(WindowInsetsCompat.Type.ime()).bottom else 0
             v.setPadding(navBars.left, topSys.top, navBars.right, imeBottom)
 
-            // Hide bottomNav while soft keyboard is open so it never gets crushed into [0,0][0,0]
-            val navVis = if (imeVisible) View.GONE else View.VISIBLE
-            bottomDivider.visibility = navVis
-            bottomNav.visibility = navVis
+            syncBottomNavigation()
             bottomNav.setPadding(0, dp(8), 0, maxOf(navBars.bottom + dp(4), dp(14)))
+            val footerBottom = if (keyboardVisible) dp(10) else maxOf(navBars.bottom + dp(4), dp(10))
+            downloadsController.selection.footer.setPadding(dp(16), dp(10), dp(16), footerBottom)
+            videosController.selection.footer.setPadding(dp(16), dp(10), dp(16), footerBottom)
             insets
         }
 
@@ -342,6 +350,8 @@ class MainActivity : AppCompatActivity() {
         }
 
         chromeRoot.addView(bottomNav, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+        chromeRoot.addView(downloadsController.selection.footer)
+        chromeRoot.addView(videosController.selection.footer)
         windowRoot.addView(chromeRoot, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         windowRoot.addView(webFullscreenHost.containerView, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         setContentView(windowRoot)
@@ -351,9 +361,16 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun syncBottomNavigation() {
+        val selecting = currentSelection?.active == true
+        bottomNav.visibility = if (keyboardVisible || selecting) View.GONE else View.VISIBLE
+        bottomDivider.visibility = if (keyboardVisible && !selecting) View.GONE else View.VISIBLE
+    }
+
     private fun switchTab(index: Int) {
         val next = index.coerceIn(0, 2)
         val prev = currentTab
+        if (prev != next) currentSelection?.finish()
         browserController.dismissUrlInputAndKeyboard()
         currentFocus?.let { focused ->
             if (focused is android.widget.EditText) {

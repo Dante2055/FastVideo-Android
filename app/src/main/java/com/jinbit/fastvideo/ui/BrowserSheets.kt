@@ -148,6 +148,7 @@ object BrowserSheets {
         anchorView: View,
         taskTitle: String,
         originUrl: String,
+        onSelect: () -> Unit,
         onOpenOrigin: () -> Unit,
         onPrioritize: (() -> Unit)? = null,
         resumableCount: Int = 0,
@@ -157,7 +158,7 @@ object BrowserSheets {
         onDeleteWithFile: () -> Unit,
         onRemoveRecordOnly: () -> Unit
     ) = MediaActionSheets.showDownloadTaskActionsPopover(
-        context, anchorView, taskTitle, originUrl, onOpenOrigin,
+        context, anchorView, taskTitle, originUrl, onSelect, onOpenOrigin,
         onPrioritize, resumableCount, onResumeAll, pausableCount, onPauseAll,
         onDeleteWithFile, onRemoveRecordOnly
     )
@@ -167,9 +168,10 @@ object BrowserSheets {
         anchorView: View,
         taskTitle: String,
         onDeleteWithFile: () -> Unit,
-        onRemoveRecordOnly: () -> Unit
+        onRemoveRecordOnly: () -> Unit,
+        unfinishedCount: Int = 0
     ) = MediaActionSheets.showDeleteDownloadTaskPopover(
-        context, anchorView, taskTitle, onDeleteWithFile, onRemoveRecordOnly
+        context, anchorView, taskTitle, onDeleteWithFile, onRemoveRecordOnly, unfinishedCount
     )
 
     fun showExistingDownloadPopover(

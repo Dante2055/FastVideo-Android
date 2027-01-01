@@ -18,7 +18,6 @@ import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.os.StatFs
-import android.provider.MediaStore
 import android.provider.Settings
 import android.text.Editable
 import android.text.TextUtils
@@ -57,7 +56,8 @@ import java.util.Locale
 
 class VideosViewController(
     private val context: Context,
-    private val scope: CoroutineScope
+    private val scope: CoroutineScope,
+    onSelectionChanged: () -> Unit
 ) {
     companion object {
         private const val MODE_DOWNLOADED = "downloaded"
@@ -98,6 +98,8 @@ class VideosViewController(
     private val rv: RecyclerView
     private val gridManager: GridLayoutManager
     private val adapter = VideoAdapter()
+    internal val selection: MultiSelectBar<LocalVideoItem>
+    private var deleting = false
 
     private var currentMode: String = DownloadRepository.getVideoLibraryMode()
     private var selectedFolderCanon: String = DownloadRepository.getSelectedVideoFolder()
@@ -234,6 +236,19 @@ class VideosViewController(
                 leftMargin = dp(8)
             }
         )
+        selection = MultiSelectBar(
+            context, library = true,
+            keyOf = { it.file.absolutePath },
+            summarize = { items -> SelectionSummary(items.sumOf { it.sizeBytes }) },
+            onModeChanged = { enabled ->
+                titleRow.visibility = if (enabled) View.GONE else View.VISIBLE
+                btnScopeFilter.visibility = titleRow.visibility
+                onSelectionChanged()
+            },
+            rebindRows = { adapter.notifyItemRangeChanged(0, adapter.itemCount, PAYLOAD_META_ONLY) },
+            confirm = ::confirmSelectedVideos
+        )
+        header.addView(selection.header)
         header.addView(searchRow)
 
         rootView.addView(header, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
@@ -559,6 +574,7 @@ class VideosViewController(
     }
 
     private fun showScopePopoverInternal() {
+        if (selection.active) return
         BrowserSheets.showVideoLibraryScopePopover(
             context = context,
             anchorView = btnScopeFilter,
@@ -760,6 +776,7 @@ class VideosViewController(
         scrollToTop: Boolean = false
     ) {
         renderJob?.cancel()
+        selection.ready = false
         val modeSnap = currentMode
         val folderSnap = selectedFolderCanon
         val hiddenSnap = hiddenFolders
@@ -968,6 +985,7 @@ class VideosViewController(
             }
 
             if (model.resolvedMode != currentMode || model.resolvedFolderCanon != selectedFolderCanon) {
+                selection.finish()
                 currentMode = model.resolvedMode
                 selectedFolderCanon = model.resolvedFolderCanon
                 DownloadRepository.setVideoLibraryMode(currentMode, selectedFolderCanon)
@@ -984,6 +1002,8 @@ class VideosViewController(
             if (model.diffResult != null) {
                 adapter.applyDiff(model.rows, model.showFolderTag, model.diffResult)
             }
+            if (selection.active) selection.update(adapter.currentItems())
+            selection.ready = true
             if (scrollToTop && model.rows.isNotEmpty()) {
                 rv.scrollToPosition(0)
             }
@@ -1039,6 +1059,7 @@ class VideosViewController(
         private var showFolder: Boolean = false
 
         fun currentRowsSnapshot(): List<VideoRowSnapshot> = ArrayList(rows)
+        fun currentItems(): List<LocalVideoItem> = rows.map { it.item }
         fun currentShowFolderTag(): Boolean = showFolder
 
         fun applyDiff(
@@ -1103,6 +1124,7 @@ class VideosViewController(
     }
 
     private inner class VideoVH(val row: LinearLayout) : RecyclerView.ViewHolder(row) {
+        private val indicator = SelectionIndicator(row, library = true)
         private val ivThumb = ImageView(context).apply {
             scaleType = ImageView.ScaleType.CENTER_CROP
             setBackgroundColor(Color.parseColor("#1E2228"))
@@ -1185,6 +1207,7 @@ class VideosViewController(
             row.addView(thumbWrap, LinearLayout.LayoutParams(dp(132), dp(76)))
             row.addView(infoCol, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
             row.addView(btnMore)
+            row.addView(indicator)
         }
 
         fun cancelThumbLoad() {
@@ -1222,11 +1245,17 @@ class VideosViewController(
                 tvDurBadge.visibility = View.GONE
             }
 
+            indicator.bind(selection.active, selection.isChecked(path))
+            btnMore.visibility = if (selection.active) View.GONE else View.VISIBLE
+            row.setOnLongClickListener {
+                if (!selection.active && !deleting) selection.begin(path, adapter.currentItems())
+                true
+            }
             row.setOnClickListener {
-                launchVideoWithCurrentScope(item)
+                if (selection.active) selection.toggle(path) else launchVideoWithCurrentScope(item)
             }
             btnMore.setOnClickListener {
-                showVideoMenu(item, btnMore)
+                if (!selection.active && !deleting) showVideoMenu(item, btnMore)
             }
 
             if (metaOnly && samePath) {
@@ -1343,52 +1372,48 @@ class VideosViewController(
                     Toast.makeText(context, tr("重命名失败", "Rename failed"), Toast.LENGTH_SHORT).show()
                 }
             },
-            onDelete = {
-                val oldPath = item.file.absolutePath
-                val oldBase = item.file.nameWithoutExtension
-                val parent = item.file.parentFile
-                var deleted = item.file.delete()
-                if (!deleted && !item.file.exists()) {
-                    deleted = true
-                }
-                if (!deleted) {
-                    deleted = runCatching {
-                        val rowsDeleted = context.contentResolver.delete(
-                            MediaStore.Video.Media.EXTERNAL_CONTENT_URI,
-                            "${MediaStore.MediaColumns.DATA} = ?",
-                            arrayOf(oldPath)
-                        )
-                        rowsDeleted > 0 && !item.file.exists()
-                    }.getOrDefault(false)
-                }
-                if (deleted) {
-                    DownloadRepository.clearResumePosition(oldPath)
-                    val scanPaths = ArrayList<String>(4).apply { add(oldPath) }
-                    parent?.listFiles()?.forEach { sibling ->
-                        val ext = sibling.extension.lowercase(Locale.ROOT)
-                        if (sibling.isFile && (ext == "srt" || ext == "vtt" || ext == "ass" || ext == "ssa")) {
-                            val sibBase = sibling.nameWithoutExtension
-                            if (sibBase.equals(oldBase, ignoreCase = true) ||
-                                (sibBase.startsWith(oldBase, ignoreCase = true) &&
-                                    sibBase.length > oldBase.length &&
-                                    (sibBase[oldBase.length] == '.' || sibBase[oldBase.length] == '_'))
-                            ) {
-                                if (sibling.delete()) {
-                                    scanPaths.add(sibling.absolutePath)
-                                }
-                            }
-                        }
-                    }
-                    runCatching {
-                        MediaScannerConnection.scanFile(context, scanPaths.toTypedArray(), null, null)
-                    }
-                    Toast.makeText(context, tr("已删除并释放空间", "File deleted"), Toast.LENGTH_SHORT).show()
-                    scheduleIncrementalReconcile(forceExistenceVerify = true, bypassThrottle = true)
-                } else {
-                    Toast.makeText(context, tr("删除失败，请检查所有文件管理权限", "Delete failed · Check storage permission"), Toast.LENGTH_SHORT).show()
+            onDelete = { deleteVideos(listOf(item)) }
+        )
+    }
+
+    private fun confirmSelectedVideos(anchor: View, items: List<LocalVideoItem>) {
+        val size = StoragePaths.formatBytes(items.sumOf { it.sizeBytes })
+        PopoverHost.openPopoverSession(context, anchor, initialWidthDp = 324) { session ->
+            MediaActionSheets.buildVideoDeleteConfirmation(
+                session,
+                tr(
+                    "确定从手机彻底删除选中的 ${items.size} 部视频（共 $size）吗？",
+                    "Permanently delete ${items.size} selected videos ($size) from this device?"
+                )
+            ) {
+                if (selection.checkConfirmation(items, ::sameLocalVideo)) {
+                    selection.finish()
+                    deleteVideos(items)
                 }
             }
-        )
+        }
+    }
+
+    private fun deleteVideos(items: List<LocalVideoItem>) {
+        if (deleting) return
+        deleting = true
+        scope.launch {
+            val result = try {
+                withContext(Dispatchers.IO) { LocalVideoDeletion.delete(context, items) }
+            } finally {
+                deleting = false
+            }
+            val message = if (result.failed == 0) {
+                tr("已删除 ${result.deleted} 部视频", "Deleted ${result.deleted} videos")
+            } else {
+                tr(
+                    "已删除 ${result.deleted} 部，${result.failed} 部失败，请检查文件是否变动及存储权限",
+                    "${result.deleted} deleted, ${result.failed} failed. Check files and storage permissions."
+                )
+            }
+            Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
+            scheduleIncrementalReconcile(forceExistenceVerify = true, bypassThrottle = true)
+        }
     }
 
     private fun createFolderFilterIconDrawable(color: Int): Drawable {

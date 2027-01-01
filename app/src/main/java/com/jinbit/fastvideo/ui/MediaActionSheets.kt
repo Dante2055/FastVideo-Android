@@ -106,26 +106,29 @@ internal object MediaActionSheets {
             })
             outer.addView(buildCompactMenuRow(context, SheetIconKind.DELETE_TRASH, "#E11D48", "#FFE4E6", tr("删除本地文件", "Delete File"), danger = true) {
                 session.push(324) { sub ->
-                    buildConfirmView(
-                        session = sub,
-                        title = tr("确认删除视频", "Delete Video"),
-                        message = tr("确定从手机彻底删除该文件（释放 $fileSizeLabel）吗？\n\n$fileDisplayName", "Permanently delete this file ($fileSizeLabel)?\n\n$fileDisplayName"),
-                        confirmLabel = tr("彻底删除", "Delete")
-                    ) {
-                        onDelete()
-                        sub.dismiss()
-                    }
+                    buildVideoDeleteConfirmation(
+                        sub,
+                        tr("确定从手机彻底删除该文件（释放 $fileSizeLabel）吗？\n\n$fileDisplayName", "Permanently delete this file ($fileSizeLabel)?\n\n$fileDisplayName"),
+                        onDelete
+                    )
                 }
             })
             outer
         }
     }
 
+    fun buildVideoDeleteConfirmation(session: PopoverSession, message: String, onDelete: () -> Unit) =
+        buildConfirmView(session, tr("确认删除视频", "Delete Video"), message, tr("彻底删除", "Delete")) {
+            onDelete()
+            session.dismiss()
+        }
+
     fun showDownloadTaskActionsPopover(
         context: Context,
         anchorView: View,
         taskTitle: String,
         originUrl: String,
+        onSelect: () -> Unit,
         onOpenOrigin: () -> Unit,
         onPrioritize: (() -> Unit)? = null,
         resumableCount: Int = 0,
@@ -145,6 +148,11 @@ internal object MediaActionSheets {
                 setBackgroundColor(Color.parseColor("#F1F4F8"))
             }, LinearLayout.LayoutParams(MATCH_PARENT, dp(1, context)).apply {
                 bottomMargin = dp(4, context)
+            })
+
+            outer.addView(buildCompactMenuRow(context, SheetIconKind.CHECK_MARK, "#18B368", "#E6F8EE", tr("多选", "Select multiple")) {
+                session.dismiss()
+                onSelect()
             })
 
             if (onPrioritize != null) {
@@ -200,14 +208,16 @@ internal object MediaActionSheets {
         anchorView: View,
         taskTitle: String,
         onDeleteWithFile: () -> Unit,
-        onRemoveRecordOnly: () -> Unit
+        onRemoveRecordOnly: () -> Unit,
+        unfinishedCount: Int = 0
     ) {
         openPopoverSession(context, anchorView, initialWidthDp = 324) { session ->
             buildDeleteDownloadTaskConfirmView(
                 session = session,
                 taskTitle = taskTitle,
                 onDeleteWithFile = onDeleteWithFile,
-                onRemoveRecordOnly = onRemoveRecordOnly
+                onRemoveRecordOnly = onRemoveRecordOnly,
+                unfinishedCount = unfinishedCount
             )
         }
     }
@@ -216,7 +226,8 @@ internal object MediaActionSheets {
         session: PopoverSession,
         taskTitle: String,
         onDeleteWithFile: () -> Unit,
-        onRemoveRecordOnly: () -> Unit
+        onRemoveRecordOnly: () -> Unit,
+        unfinishedCount: Int = 0
     ): View {
         val context = session.context
         val outer = LinearLayout(context).apply {
@@ -237,6 +248,18 @@ internal object MediaActionSheets {
             setTextColor(Color.parseColor("#334155"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.4f)
         })
+
+        if (unfinishedCount > 0) {
+            body.addView(TextView(context).apply {
+                text = tr(
+                    "含 $unfinishedCount 项未完成的下载。「仅移除记录」也会停止这些任务并清除续传缓存。",
+                    "$unfinishedCount unfinished. Removing records also stops these downloads and clears resume data."
+                )
+                setPadding(0, dp(6, context), 0, 0)
+                setTextColor(Color.parseColor("#A8580D"))
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            })
+        }
 
         body.addView(
             buildPillButton(context, tr("连文件一起删", "Delete Task & File"), bgHex = "#EF4444", textHex = "#FFFFFF") {

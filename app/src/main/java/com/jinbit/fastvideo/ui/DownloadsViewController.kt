@@ -44,6 +44,7 @@ import kotlin.math.hypot
 class DownloadsViewController(
     private val context: Context,
     scope: CoroutineScope,
+    onSelectionChanged: () -> Unit,
     private val onOpenPageUrl: (String) -> Unit
 ) {
     val rootView: LinearLayout = LinearLayout(context).apply {
@@ -57,6 +58,7 @@ class DownloadsViewController(
     private val emptyView: TextView
     private val rv: RecyclerView
     private val adapter = TaskAdapter()
+    internal val selection: MultiSelectBar<DownloadTask>
     private val touchSlop = ViewConfiguration.get(context).scaledTouchSlop
     private var cachedStorageText: String = ""
     private var lastStorageQueryAtMs: Long = 0L
@@ -103,6 +105,18 @@ class DownloadsViewController(
         topBar.addView(titleCol, LinearLayout.LayoutParams(0, WRAP_CONTENT, 1f))
         topBar.addView(btnThreads)
         rootView.addView(topBar, LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT))
+        selection = MultiSelectBar(
+            context, library = false,
+            keyOf = DownloadTask::id,
+            summarize = ::selectedDownloads,
+            onModeChanged = { enabled ->
+                topBar.visibility = if (enabled) View.GONE else View.VISIBLE
+                onSelectionChanged()
+            },
+            rebindRows = { adapter.notifyItemRangeChanged(0, adapter.itemCount) },
+            confirm = ::confirmSelectedDownloads
+        )
+        rootView.addView(selection.header)
 
         val bodyFrame = FrameLayout(context)
         rv = RecyclerView(context).apply {
@@ -128,6 +142,7 @@ class DownloadsViewController(
                 list to qOrder
             }.collectLatest { (list, qOrder) ->
                 adapter.submit(list, qOrder)
+                selection.update(list)
                 emptyView.visibility = if (list.isEmpty()) View.VISIBLE else View.GONE
                 tvFreeSpace.text = formatStorageLine()
             }
@@ -137,6 +152,27 @@ class DownloadsViewController(
                 btnThreads.text = tr("⚡ $c 线程 ▾", "⚡ $c Threads ▾")
             }
         }
+    }
+
+    private fun confirmSelectedDownloads(anchor: View, tasks: List<DownloadTask>) {
+        val info = selectedDownloads(tasks)
+        fun remove(deleteFiles: Boolean) {
+            selection.update(DownloadRepository.tasks.value)
+            if (!selection.checkConfirmation(tasks, ::sameDownload)) return
+            DownloadService.cancelBatch(context, tasks.map { it.id }, deleteFiles)
+            selection.finish()
+        }
+        BrowserSheets.showDeleteDownloadTaskPopover(
+            context = context,
+            anchorView = anchor,
+            taskTitle = tr(
+                "已选 ${tasks.size} 项 · 已下载 ${info.sizeText}",
+                "${tasks.size} selected · Downloaded ${info.sizeText}"
+            ),
+            onDeleteWithFile = { remove(true) },
+            onRemoveRecordOnly = { remove(false) },
+            unfinishedCount = info.unfinished
+        )
     }
 
     fun refreshStorageLabel() {
@@ -254,6 +290,7 @@ class DownloadsViewController(
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
         }
         private val btnPrimary = smallActionBtn("#18B368", Color.WHITE)
+        private val indicator = SelectionIndicator(card, library = false)
         private val btnDelete = smallActionBtn("#F1F3F6", Color.parseColor("#D9383A")).apply {
             text = tr("删除", "Delete")
         }
@@ -283,6 +320,7 @@ class DownloadsViewController(
             bottomRow.addView(btnDelete, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply {
                 leftMargin = dp(8)
             })
+            bottomRow.addView(indicator)
             card.addView(bottomRow)
 
             tvTitle.addOnLayoutChangeListener { _, left, _, right, _, _, _, _, _ ->
@@ -293,6 +331,7 @@ class DownloadsViewController(
             }
 
             tvTitle.setOnTouchListener { v, event ->
+                if (selection.active) return@setOnTouchListener false
                 when (event.actionMasked) {
                     MotionEvent.ACTION_DOWN -> {
                         if (isTouchOnOriginSuffix(event.x, event.y)) {
@@ -450,7 +489,12 @@ class DownloadsViewController(
         fun bind(task: DownloadTask, queuedRank: Int) {
             btnDelete.text = tr("删除", "Delete")
             val baseTitle = "[${task.resolutionLabel}] ${task.title}"
-            val originUrl = task.effectivePageUrl
+            val selecting = selection.active
+            val originUrl = if (selecting) "" else task.effectivePageUrl
+            if (selecting) trackingSuffixTap = false
+            indicator.bind(selecting, selection.isChecked(task.id))
+            btnPrimary.visibility = if (selecting) View.GONE else View.VISIBLE
+            btnDelete.visibility = btnPrimary.visibility
             val targetW = tvTitle.width.takeIf { it > 0 } ?: expectedCardTitleWidth()
             val langEn = I18n.isEnglish()
             if (baseTitle != currentBaseTitle || originUrl != currentOriginUrl || targetW != lastFormattedWidth || langEn != lastLangEn) {
@@ -463,6 +507,7 @@ class DownloadsViewController(
 
             card.isLongClickable = true
             card.setOnLongClickListener {
+                if (selection.active) return@setOnLongClickListener true
                 val snapshot = DownloadRepository.tasks.value
                 val activeDlCount = snapshot.count { it.status == TaskStatus.DOWNLOADING }
                 val maxAllowed = DownloadRepository.maxConcurrentDownloads.value
@@ -476,6 +521,7 @@ class DownloadsViewController(
                     anchorView = tvTitle,
                     taskTitle = task.title,
                     originUrl = originUrl,
+                    onSelect = { selection.begin(task.id, DownloadRepository.tasks.value) },
                     onOpenOrigin = {
                         if (originUrl.isNotBlank()) onOpenPageUrl(originUrl)
                     },
@@ -645,6 +691,10 @@ class DownloadsViewController(
                 }
             }
 
+            if (selecting) {
+                card.setOnClickListener { selection.toggle(task.id) }
+                return
+            }
             btnDelete.setOnClickListener {
                 BrowserSheets.showDeleteDownloadTaskPopover(
                     context = context,
