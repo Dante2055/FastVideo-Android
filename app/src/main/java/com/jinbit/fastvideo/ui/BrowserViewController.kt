@@ -1535,9 +1535,105 @@ class BrowserViewController(
                     if (el.querySelector('video, iframe, canvas')) return true;
                     var imgs = el.querySelectorAll('img');
                     for (var m = 0; m < imgs.length; m++) {
-                        if (imgs[m].offsetWidth >= 88 || imgs[m].offsetHeight >= 68) return true;
+                        var im = imgs[m];
+                        var imSrc = im.currentSrc || im.getAttribute('src') || im.getAttribute('data-src') || '';
+                        if (im.offsetWidth >= 88 || im.offsetHeight >= 68 || AD_RE.test(imSrc) ||
+                            (im.complete && im.naturalWidth === 0 && imSrc.length > 8)) {
+                            return true;
+                        }
                     }
                     return false;
+                }
+
+                function hasCornerCloseControl(el, parentRect) {
+                    if (!el || !el.querySelectorAll) return false;
+                    var controls = el.querySelectorAll('button, svg, span, i, b, a, div');
+                    for (var k = 0; k < controls.length && k < 36; k++) {
+                        var c = controls[k];
+                        var txt = (c.textContent || '').trim();
+                        if (txt === '×' || txt === '✕' || txt === '✖' || txt === '✗' || txt === 'X' || txt === 'x' || txt === '关闭') {
+                            return true;
+                        }
+                        var clsId = ((c.id || '') + ' ' + (typeof c.className === 'string' ? c.className : '') + ' ' +
+                            (c.getAttribute('aria-label') || '') + ' ' + (c.getAttribute('title') || '')).toLowerCase();
+                        if (clsId.indexOf('close') !== -1 || clsId.indexOf('dismiss') !== -1) {
+                            return true;
+                        }
+                        if ((c.tagName === 'SVG' || c.tagName === 'BUTTON') && parentRect && parentRect.width > 0) {
+                            if (c.tagName === 'BUTTON' && txt.length > 2) continue;
+                            var cr = c.getBoundingClientRect();
+                            if (cr.width >= 8 && cr.width <= 48 && cr.height >= 8 && cr.height <= 48 &&
+                                cr.top <= parentRect.top + 42 &&
+                                (cr.right >= parentRect.right - 48 || cr.left <= parentRect.left + 48)) {
+                                return true;
+                            }
+                        }
+                    }
+                    return false;
+                }
+
+                function hasPromoOutboundOrAdLink(el) {
+                    if (!el || !el.querySelectorAll) return false;
+                    var curHost = (location.hostname || '').toLowerCase().replace(/^www\./, '');
+                    var anchors = el.tagName === 'A' ? [el] : el.querySelectorAll('a[href]');
+                    var validCount = 0;
+                    var hasPromo = false;
+                    for (var i = 0; i < anchors.length; i++) {
+                        var a = anchors[i];
+                        var raw = (a.getAttribute('href') || '').trim();
+                        if (!raw || raw === '#' || raw.indexOf('javascript:') === 0) continue;
+                        validCount++;
+                        if (AD_RE.test(raw) || NAV_AD_RE.test(raw)) return true;
+                        var tgt = (a.getAttribute('target') || '').toLowerCase();
+                        var rel = (a.getAttribute('rel') || '').toLowerCase();
+                        var aHost = '';
+                        try { aHost = new URL(raw, location.href).hostname.toLowerCase().replace(/^www\./, ''); } catch(e) {}
+                        if ((aHost && curHost && aHost !== curHost) ||
+                            tgt === '_blank' ||
+                            rel.indexOf('sponsored') !== -1 ||
+                            rel.indexOf('nofollow') !== -1 ||
+                            /\/(?:go|out|jump|click|promo|redirect|ads?|dm)\b/i.test(raw)) {
+                            hasPromo = true;
+                        }
+                    }
+                    return hasPromo && validCount <= 2;
+                }
+
+                function isFixedBottomPromoBanner(el, cs, rawTxt) {
+                    if (!el || !cs || cs.position !== 'fixed') return false;
+                    if (rawTxt.length > 24) return false;
+                    var r = el.getBoundingClientRect();
+                    if (r.height < 48 || r.height > 260 || r.width < 150 || r.width > window.innerWidth + 6) return false;
+                    if (r.top < window.innerHeight * 0.48) return false;
+                    if (el.closest && el.closest('header, nav, footer, form, [role="navigation"], [role="menu"], [role="dialog"], [aria-modal="true"]')) {
+                        return false;
+                    }
+                    if (el.querySelector && el.querySelector('header, nav, form, input, select, textarea, [role="navigation"], [role="menu"], [role="dialog"]')) {
+                        return false;
+                    }
+                    if (isProtectedMoviePlayer(el)) return false;
+                    if (!hasCornerCloseControl(el, r)) return false;
+
+                    // Orphaned floating ad wrapper left behind after inner ad iframe was removed
+                    if (rawTxt.length <= 4 &&
+                        !el.querySelector('img, video, canvas, input, select, textarea') &&
+                        el.querySelectorAll('a[href]').length === 0) {
+                        return true;
+                    }
+
+                    var hasBannerVisual = false;
+                    var imgs = el.querySelectorAll('img, canvas, iframe');
+                    for (var m = 0; m < imgs.length; m++) {
+                        if (imgs[m].offsetWidth >= 140 && imgs[m].offsetHeight >= 40) {
+                            hasBannerVisual = true;
+                            break;
+                        }
+                    }
+                    if (!hasBannerVisual && cs.backgroundImage && cs.backgroundImage !== 'none' && cs.backgroundImage.indexOf('url(') !== -1) {
+                        hasBannerVisual = true;
+                    }
+                    if (!hasBannerVisual) return false;
+                    return hasPromoOutboundOrAdLink(el) || el.querySelector('iframe') !== null;
                 }
 
                 var cleanSeen = window.__fvCleanSeen || (window.__fvCleanSeen = typeof WeakSet !== 'undefined' ? new WeakSet() : null);
@@ -1673,25 +1769,36 @@ class BrowserViewController(
                         }
 
                         var isFixed = cs.position === 'fixed' || cs.position === 'sticky';
-                        var h2 = el.offsetHeight;
-                        if (!isFixed && (h2 <= 40 || h2 >= 460)) {
-                            if (cleanSeen && h2 > 0) cleanSeen.add(el);
+                        var rawTxt = (el.textContent || '').trim();
+                        if (cs.position === 'fixed' && isFixedBottomPromoBanner(el, cs, rawTxt)) {
+                            killNode(el);
                             continue;
                         }
 
-                        var rawTxt = (el.textContent || '').trim();
+                        var h2 = el.offsetHeight;
+                        if (!isFixed && (h2 <= 14 || h2 >= 460)) {
+                            if (cleanSeen && h2 > 14) cleanSeen.add(el);
+                            continue;
+                        }
+
                         var explicitCamToken = rawTxt.indexOf('♀') !== -1 || rawTxt.indexOf('⚤') !== -1 ||
                             rawTxt.indexOf('♂') !== -1 || rawTxt.toLowerCase().indexOf('lovense') !== -1;
+                        var dualLiveStrip = isDualLiveCamBanner(el);
                         var camVisual = explicitCamToken || hasCamVisualMedia(el);
-                        var hasSuspiciousSignal = (camVisual && (isCamCardText(rawTxt) || isDualLiveCamBanner(el))) ||
+                        var isExplicitLiveCamStrip = (explicitCamToken && isCamCardText(rawTxt)) || (dualLiveStrip && camVisual);
+                        var hasSuspiciousSignal = (camVisual && (isCamCardText(rawTxt) || dualLiveStrip)) ||
                             (isFixed && camVisual && (rawTxt.indexOf('直播') !== -1 || /\bLIVE\b/.test(rawTxt) || el.querySelector('video') !== null));
                         if (!hasSuspiciousSignal) {
-                            if (cleanSeen && h2 > 0) cleanSeen.add(el);
+                            if (cleanSeen && !isFixed && h2 > 40) cleanSeen.add(el);
                             continue;
                         }
 
-                        if (isProtectedMoviePlayer(el) || isSiteNavigationOrUi(el)) {
-                            if (cleanSeen) cleanSeen.add(el);
+                        if (isProtectedMoviePlayer(el) || (!isExplicitLiveCamStrip && isSiteNavigationOrUi(el))) {
+                            if (cleanSeen && !isFixed) cleanSeen.add(el);
+                            continue;
+                        }
+                        if (isExplicitLiveCamStrip && el.closest &&
+                            el.closest('header, nav, form, [role="navigation"], [role="menu"], [role="dialog"]')) {
                             continue;
                         }
 
@@ -1702,7 +1809,7 @@ class BrowserViewController(
                                 continue;
                             }
                         }
-                        if (h2 > 40 && h2 < 460 && camVisual && (isCamCardText(rawTxt) || isDualLiveCamBanner(el))) {
+                        if (h2 > 14 && h2 < 460 && camVisual && (isCamCardText(rawTxt) || isDualLiveCamBanner(el))) {
                             killNode(el);
                         }
                     }
